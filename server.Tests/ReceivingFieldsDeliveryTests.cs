@@ -18,21 +18,12 @@ namespace paprika.Tests;
 
 public sealed class ReceivingFieldsDeliveryTests
 {
-    private const string PrintedCarrier = "Example Receivng Freight";
-    private const string ReviewedCarrier = "Example Receiving Freight";
-    private static readonly (string Name, string Label, string PrintedValue, int Page)[] Fields =
-    [
-        ("shipment_id", "Shipment ID", "SYN-SHIP-1001", 1),
-        ("bol", "BOL", "SYN-BOL-2002", 1),
-        ("po", "PO", "00003003", 1),
-        ("carrier", "Carrier", PrintedCarrier, 1),
-        ("pickup_address", "Pickup address", "101 Example Way, Testville", 2),
-        ("delivery_address", "Delivery address", "202 Sample Road, Testville", 2),
-    ];
-
     [Fact]
     public async Task ApprovedReceivingFieldsReachIdempotentReceiverWithReviewedValueAndEvidence()
     {
+        var expected = ReadFixture<ExpectedPacket>("receiving-expected.json");
+        var expectedDocument = Assert.Single(expected.Documents);
+        var pages = ReadFixture<string[]>("receiving-pages.json");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var ct = timeout.Token;
         using var firstAttempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -94,66 +85,110 @@ public sealed class ReceivingFieldsDeliveryTests
             ct
         );
         var registered = await Body<ExtractionDefinitionResponse>(created, ct);
+        Assert.Equal(expected.Definition.Id, registered.Definition.Id);
+        Assert.Equal(expected.Definition.Version, registered.Definition.Version);
+        Assert.Equal(expected.Definition.Sha256, registered.Sha256);
         var workflow = PublishReceivingWorkflow(store, registered);
-        var packet = await Upload(client, app.Root, workflow, ct);
+        var packet = await Upload(client, app.Root, workflow, pages, expected, ct);
         Assert.False(packet.TestRun);
         Assert.Equal("simulation", packet.Mode);
         Assert.Equal(workflow.Id, packet.Workflow.Id);
         Assert.Equal(workflow.Version, packet.Workflow.Version);
         var doc = Assert.Single(packet.Documents);
-        Assert.Equal("bol", doc.Type);
-        Assert.Equal(2, doc.PageIds.Count);
+        Assert.Equal(expectedDocument.Type, doc.Type);
+        Assert.Equal(pages.Length, doc.PageIds.Count);
+        for (var i = 0; i < pages.Length; i++)
+        {
+            var page = Assert.Single(packet.Pages, p => p.PageNumber == i + 1);
+            Assert.Equal(doc.PageIds[i], page.Id);
+            Assert.Equal(pages[i], page.Text.ReplaceLineEndings("\n"));
+        }
 
         var packetUrl = $"/api/packets/{packet.Id}";
         using var extractedResponse = await client.GetAsync($"/api/extraction/{packet.Id}", ct);
-        var originalRun = Assert.Single(
+        var run = Assert.Single(
             (await Body<ExtractionHistoryResponse>(extractedResponse, ct)).Runs
         );
-        Assert.Equal(packet.Revision, originalRun.PacketRevision);
-        var original = Assert.Single(originalRun.Results).Fields.Single(f => f.Name == "carrier");
-        Assert.Equal("extracted", original.Status);
-        Assert.Equal(PrintedCarrier, original.Value);
-        Assert.Single(original.Evidence);
+        Assert.Equal(packet.Revision, run.PacketRevision);
+        foreach (var field in expectedDocument.Fields)
+        {
+            var original = Assert.Single(run.Results).Fields.Single(f => f.Name == field.Name);
+            var printed = Assert.Single(field.Evidence);
+            var span = Assert.Single(original.Evidence);
+            var page = packet.Pages.Single(p => p.PageNumber == printed.PageNumber);
+            Assert.Equal("extracted", original.Status);
+            Assert.Equal(printed.Text, original.Value);
+            Assert.Equal(page.Id, span.PageId);
+            Assert.Equal(printed.Text, span.Text);
+            Assert.Equal(printed.Text, page.Text.Substring(span.Offset, span.Length));
+            if (field.Status != "corrected")
+                continue;
 
-        using var correctionResponse = await client.PostAsJsonAsync(
-            $"/api/extraction/{packet.Id}/corrections",
-            new ExtractionCorrection(
-                packet.Revision,
-                originalRun.Id,
-                doc.Id,
-                "carrier",
-                ReviewedCarrier,
-                "Standardized the carrier spelling and retained the printed value as evidence.",
-                original.Evidence
-            ),
-            ct
-        );
-        var correction = await Body<ExtractionCorrectionResponse>(correctionResponse, ct);
-        Assert.Equal("review", correction.Packet.Status);
-        Assert.Equal(packet.Revision + 1, correction.Packet.Revision);
-        var corrected = Assert
-            .Single(correction.Run.Results)
-            .Fields.Single(f => f.Name == "carrier");
-        Assert.Equal("corrected", corrected.Status);
-        Assert.Equal(ReviewedCarrier, corrected.Value);
-        Assert.Equal(original.Evidence, corrected.Evidence);
+            using var response = await client.PostAsJsonAsync(
+                $"/api/extraction/{packet.Id}/corrections",
+                new ExtractionCorrection(
+                    packet.Revision,
+                    run.Id,
+                    doc.Id,
+                    field.Name,
+                    field.Value,
+                    field.Value is null
+                        ? "Clear the optional delivery address; keep its printed evidence."
+                        : "Standardize the carrier spelling; keep its printed evidence.",
+                    [],
+                    field.Value is null ? "omit" : "transcription"
+                ),
+                ct
+            );
+            var correction = await Body<ExtractionCorrectionResponse>(response, ct);
+            Assert.Equal("review", correction.Packet.Status);
+            Assert.Equal(packet.Revision + 1, correction.Packet.Revision);
+            packet = correction.Packet;
+            run = correction.Run;
+            var corrected = Assert.Single(run.Results).Fields.Single(f => f.Name == field.Name);
+            Assert.Equal("corrected", corrected.Status);
+            Assert.Equal(field.Value, corrected.Value);
+            Assert.Equal(original.Evidence, corrected.Evidence);
+        }
 
         using (var unapproved = await client.GetAsync($"{packetUrl}/export", ct))
             Assert.Equal(HttpStatusCode.Conflict, unapproved.StatusCode);
         using var approvedResponse = await client.PutAsJsonAsync(
             $"{packetUrl}/review",
-            new ReviewRequest(correction.Packet.Revision, correction.Packet.Documents, true),
+            new ReviewRequest(packet.Revision, packet.Documents, true),
             ct
         );
         var approved = await Body<PacketResponse>(approvedResponse, ct);
         Assert.Equal("approved", approved.Status);
-        Assert.Equal(correction.Packet.Revision + 1, approved.Revision);
+        Assert.Equal(packet.Revision + 1, approved.Revision);
         Assert.Equal(packet.Workflow.Hash, approved.Workflow.Hash);
         using var export = await client.GetAsync($"{packetUrl}/export", ct);
         export.EnsureSuccessStatusCode();
         Assert.Equal("application/zip", export.Content.Headers.ContentType!.MediaType);
-        var approvedFields = ReadFields(await export.Content.ReadAsByteArrayAsync(ct));
-        AssertFields(approvedFields, approved, registered);
+        var approvedZip = await export.Content.ReadAsByteArrayAsync(ct);
+        using (var zip = new ZipArchive(new MemoryStream(approvedZip)))
+        {
+            Assert.Equal(
+                ["001-bol.pdf", "fields.json", "manifest.json", "platform.json"],
+                zip.Entries.Select(entry => entry.FullName).Order(StringComparer.Ordinal)
+            );
+            using var manifest = JsonDocument.Parse(zip.GetEntry("manifest.json")!.Open());
+            var mapping = Assert.Single(
+                manifest.RootElement.GetProperty("documents").EnumerateArray()
+            );
+            var filename = mapping.GetProperty("file").GetString();
+            Assert.Equal("001-bol.pdf", filename);
+            using var stream = zip.GetEntry(filename!)!.Open();
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer, ct);
+            using var pdf = UglyToad.PdfPig.PdfDocument.Open(buffer.ToArray());
+            Assert.Equal(pages.Length, pdf.NumberOfPages);
+            for (var i = 0; i < pages.Length; i++)
+                foreach (var line in pages[i].Split('\n'))
+                    Assert.Contains(line, pdf.GetPage(i + 1).Text);
+        }
+        var approvedFields = ReadFields(approvedZip);
+        AssertFields(approvedFields, approved, expected);
 
         using var queuedResponse = await client.PostAsJsonAsync(
             $"/api/connectors/receiving/packets/{approved.Id}/deliveries",
@@ -189,6 +224,7 @@ public sealed class ReceivingFieldsDeliveryTests
         var requests = attempts.ToArray();
         Assert.Equal(2, requests.Length);
         Assert.Equal(requests[0].Bytes, requests[1].Bytes);
+        Assert.Equal(approvedZip, requests[1].Bytes);
         Assert.All(requests, request =>
         {
             Assert.Equal(queued.IdempotencyKey, request.Key);
@@ -200,11 +236,9 @@ public sealed class ReceivingFieldsDeliveryTests
         });
         Assert.Equal(approvedFields, ReadFields(requests[1].Bytes));
         Assert.Same(businessRecord.Value, Assert.Single(records).Value);
-        foreach (var field in Fields)
-            Assert.Equal(
-                ApprovedValue(field.Name, field.PrintedValue),
-                businessRecord.Value.Fields[field.Name]
-            );
+        Assert.Equal(expectedDocument.Fields.Length, businessRecord.Value.Fields.Count);
+        foreach (var field in expectedDocument.Fields)
+            Assert.Equal(field.Value, businessRecord.Value.Fields[field.Name]);
 
         using var receiptResponse = await client.PostAsJsonAsync(
             $"/api/connectors/deliveries/{delivered.Id}/receipt",
@@ -254,23 +288,18 @@ public sealed class ReceivingFieldsDeliveryTests
         HttpClient client,
         string root,
         CatalogEntry workflow,
+        string[] pages,
+        ExpectedPacket expected,
         CancellationToken ct
     )
     {
-        var path = Path.Combine(root, "synthetic-receiving.pdf");
-        var texts = Enumerable
-            .Range(1, 2)
-            .Select(page =>
-                $"ARTIFICIAL BILL OF LADING\nPage {page} of 2\n"
-                + string.Join(
-                    '\n',
-                    Fields.Where(f => f.Page == page).Select(f => $"{f.Label}: {f.PrintedValue}")
-                )
-            )
-            .ToArray();
-        Pdfs.Synthetic(path, texts);
+        var path = Path.Combine(root, expected.SourceName);
+        Pdfs.Synthetic(path, pages);
+        var bytes = await File.ReadAllBytesAsync(path, ct);
+        // The offline handoff generator verifies the same digest before writing its PDF.
+        Assert.Equal(expected.SourceSha256, Convert.ToHexStringLower(SHA256.HashData(bytes)));
         using var form = new MultipartFormDataContent();
-        var file = new ByteArrayContent(await File.ReadAllBytesAsync(path, ct));
+        var file = new ByteArrayContent(bytes);
         file.Headers.ContentType = new("application/pdf");
         form.Add(file, "files", Path.GetFileName(path));
         form.Add(new StringContent(workflow.Id), "workflowId");
@@ -287,8 +316,13 @@ public sealed class ReceivingFieldsDeliveryTests
         return packet;
     }
 
-    private static string ApprovedValue(string name, string printedValue) =>
-        name == "carrier" ? ReviewedCarrier : printedValue;
+    private static T ReadFixture<T>(string name)
+    {
+        using var stream = typeof(ReceivingFieldsDeliveryTests).Assembly.GetManifestResourceStream(
+            name
+        )!;
+        return JsonSerializer.Deserialize<T>(stream, Contract.Json)!;
+    }
 
     private static byte[] ReadFields(byte[] bytes)
     {
@@ -302,44 +336,44 @@ public sealed class ReceivingFieldsDeliveryTests
     private static void AssertFields(
         byte[] fieldsBytes,
         PacketResponse packet,
-        ExtractionDefinitionResponse definition
+        ExpectedPacket expected
     )
     {
         using var json = JsonDocument.Parse(fieldsBytes);
         var root = json.RootElement;
-        Assert.Equal(1, root.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(expected.SchemaVersion, root.GetProperty("schemaVersion").GetInt32());
         Assert.Equal(packet.Id, root.GetProperty("packetId").GetString());
         Assert.Equal(packet.Revision, root.GetProperty("revision").GetInt32());
         Assert.Equal(packet.Workflow.Hash, root.GetProperty("workflowHash").GetString());
         var identity = root.GetProperty("definition");
-        Assert.Equal(definition.Definition.Id, identity.GetProperty("id").GetString());
-        Assert.Equal(definition.Definition.Version, identity.GetProperty("version").GetInt32());
-        Assert.Equal(definition.Sha256, identity.GetProperty("sha256").GetString());
+        Assert.Equal(expected.Definition.Id, identity.GetProperty("id").GetString());
+        Assert.Equal(expected.Definition.Version, identity.GetProperty("version").GetInt32());
+        Assert.Equal(expected.Definition.Sha256, identity.GetProperty("sha256").GetString());
         var document = Assert.Single(root.GetProperty("documents").EnumerateArray());
         var approvedDocument = Assert.Single(packet.Documents);
         Assert.Equal(approvedDocument.Id, document.GetProperty("documentId").GetString());
         Assert.Equal(approvedDocument.Type, document.GetProperty("type").GetString());
         var fields = document.GetProperty("fields").EnumerateArray().ToArray();
-        Assert.Equal(Fields.Length, fields.Length);
-        foreach (var (name, _, printedValue, pageNumber) in Fields)
+        var expectedFields = Assert.Single(expected.Documents).Fields;
+        Assert.Equal(expectedFields.Length, fields.Length);
+        foreach (var expectedField in expectedFields)
         {
-            var field = Assert.Single(fields, f => f.GetProperty("name").GetString() == name);
-            Assert.Equal("text", field.GetProperty("kind").GetString());
-            Assert.Equal(ApprovedValue(name, printedValue), field.GetProperty("value").GetString());
-            Assert.Equal(
-                name == "carrier" ? "corrected" : "extracted",
-                field.GetProperty("status").GetString()
+            var field = Assert.Single(fields, f =>
+                f.GetProperty("name").GetString() == expectedField.Name
             );
+            Assert.Equal(expectedField.Kind, field.GetProperty("kind").GetString());
+            Assert.Equal(expectedField.Value, field.GetProperty("value").GetString());
+            Assert.Equal(expectedField.Status, field.GetProperty("status").GetString());
             var evidence = Assert.Single(field.GetProperty("evidence").EnumerateArray());
             Assert.Equal(5, evidence.EnumerateObject().Count());
-            var page = packet.Pages.Single(p => p.PageNumber == pageNumber);
-            var offset = page.Text.IndexOf(printedValue, StringComparison.Ordinal);
-            Assert.True(offset >= 0, $"Missing printed value for {name} on page {pageNumber}.");
+            var printed = Assert.Single(expectedField.Evidence);
+            var page = packet.Pages.Single(p => p.PageNumber == printed.PageNumber);
             Assert.Equal(page.Id, evidence.GetProperty("pageId").GetString());
             Assert.Equal(page.SourceId, evidence.GetProperty("sourceId").GetString());
-            Assert.Equal(pageNumber, evidence.GetProperty("pageNumber").GetInt32());
-            Assert.Equal(offset, evidence.GetProperty("offset").GetInt32());
-            Assert.Equal(printedValue.Length, evidence.GetProperty("length").GetInt32());
+            Assert.Equal(printed.PageNumber, evidence.GetProperty("pageNumber").GetInt32());
+            var offset = evidence.GetProperty("offset").GetInt32();
+            var length = evidence.GetProperty("length").GetInt32();
+            Assert.Equal(printed.Text, page.Text.Substring(offset, length));
         }
     }
 
@@ -358,6 +392,28 @@ public sealed class ReceivingFieldsDeliveryTests
         Dictionary<string, string?> Fields,
         string ReceiptId
     );
+
+    private sealed record ExpectedPacket(
+        int SchemaVersion,
+        string SourceName,
+        string SourceSha256,
+        ExpectedDefinition Definition,
+        ExpectedDocument[] Documents
+    );
+
+    private sealed record ExpectedDefinition(string Id, int Version, string Sha256);
+
+    private sealed record ExpectedDocument(string Type, ExpectedField[] Fields);
+
+    private sealed record ExpectedField(
+        string Name,
+        string Kind,
+        string? Value,
+        string Status,
+        ExpectedSpan[] Evidence
+    );
+
+    private sealed record ExpectedSpan(int PageNumber, string Text);
 
     private sealed class ReceivingFactory(string endpoint) : WebApplicationFactory<Program>
     {

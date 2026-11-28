@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Expected approved fields for the synthetic receiving PDF",
+  "type": "object",
+  "required": ["schemaVersion", "sourceName", "sourceSha256", "definition", "documents"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "sourceName": { "type": "string", "minLength": 1 },
+    "sourceSha256": { "$ref": "#/$defs/sha256" },
+    "definition": {
+      "type": "object",
+      "required": ["id", "version", "sha256"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "documents": {
+      "type": "array", "minItems": 1, "maxItems": 1,
+      "items": {
+        "type": "object", "required": ["type", "fields"],
+        "properties": {
+          "type": { "const": "bol" },
+          "fields": {
+            "type": "array", "minItems": 6, "maxItems": 6,
+            "items": { "$ref": "#/$defs/field" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "field": {
+      "type": "object", "required": ["name", "kind", "status", "value", "evidence"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "const": "text" },
+        "status": { "enum": ["extracted", "corrected"] },
+        "value": { "type": ["string", "null"] },
+        "evidence": {
+          "type": "array", "minItems": 1, "maxItems": 1,
+          "items": {
+            "type": "object", "required": ["pageNumber", "text"],
+            "properties": {
+              "pageNumber": { "type": "integer", "minimum": 1 },
+              "text": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

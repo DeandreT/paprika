@@ -6,6 +6,8 @@ For packet API writes, send `X-paprika: 1`. This is a request marker, not authen
 
 ## Upload, review and download
 
+The packet response exposes a read-only `workflowSha256`, the digest of the entire frozen workflow. Match it to `workflowSha256` on the extraction run when evaluating initial predictions. `workflow.hash` is the catalog identity and is not interchangeable with this digest.
+
 1. `POST /api/packets` as `multipart/form-data` with one `files` part per PDF, PNG or JPEG. Supply an `Idempotency-Key` and reuse it for the same upload if the response is lost. The response contains the queued packet, not the final classification.
 2. Poll `GET /api/packets/{id}` until processing completes. Use the returned revision and page IDs for review.
 3. `PUT /api/packets/{id}/review` to save or approve. Send the current revision and assign every page to exactly one nonempty document. A `409` means the revision or operation is no longer valid: reload the packet before deciding whether to resubmit. Editing an approved packet clears approval; approve the new revision separately.

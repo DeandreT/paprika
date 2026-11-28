@@ -21,6 +21,13 @@ public sealed class PlatformReleaseIntegrationTests
         await using var app = new ReleaseFactory();
         using var client = app.Client();
         var setup = await app.ConfiguredPacket(client);
+        var packetJson = await Get<JsonElement>(client, $"/api/packets/{setup.Packet.Id}");
+        var history = await Get<JsonElement>(client, $"/api/extraction/{setup.Packet.Id}");
+        var rawRun = Assert.Single(history.GetProperty("runs").EnumerateArray());
+        var workflowSha256 = packetJson.GetProperty("workflowSha256").GetString();
+        Assert.Equal(ExtractionStorage.Hash(setup.Packet.Workflow), workflowSha256);
+        Assert.NotEqual(setup.Packet.Workflow.Hash, workflowSha256);
+        Assert.Equal(workflowSha256, rawRun.GetProperty("workflowSha256").GetString());
         var reference = Assert.Single(
             await Get<ReferenceResult[]>(client, $"/api/references/packets/{setup.Packet.Id}")
         );

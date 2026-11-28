@@ -35,4 +35,20 @@ Start with the [receiving field definition](examples/receiving-fields.json). An 
 
 Set required fields based on the receiving contract. If names or addresses aren't labeled, consider [AI fields](extraction-platform.md#field-and-table-extraction) and verify them during review. Approve the corrected packet before delivery.
 
+### Verify the synthetic handoff
+
+Use the [two-page receiving fixture](../tests/fixtures/receiving/) and the definition above in a simulation workflow. Generate the file with the original filename:
+
+```sh
+python tests/fixtures/receiving/generate_pdf.py synthetic-receiving.pdf
+```
+
+Upload it as one BOL. Choose **Text read incorrectly** to correct the carrier spelling to `Example Receiving Freight` and **Omit from delivery** to clear the optional `delivery_address`. Both actions retain the printed evidence. Approve, download the ZIP, and check it offline:
+
+```sh
+python scripts/check-receiving-export.py approved.zip
+```
+
+The checker reads only `fields.json` and `manifest.json`. It verifies the declared source digest, the six approved field values and statuses, and where the evidence points in the fixture's source text. It works with simulation exports generated on Windows or Linux. The receiving integration test separately opens the exported PDF, checks both pages, and verifies the delivered ZIP against the download. For receiver acceptance, queue the same revision to a configured test receiver using a published workflow (draft test runs cannot deliver), check its saved PO is `"00003003"` and its cleared address is null, then verify a replay returns the original receipt and leaves one record.
+
 An HTTP receiver should compute the content SHA-256, verify it against `X-Content-SHA256`, and store it with the `Idempotency-Key` and accepted record. A retry with the same key and bytes must return the same acknowledgement without creating another record. Reject a reused key with different bytes. The sender's `2xx` only confirms transport; record a [business receipt](connectors-platform.md#actual-delivery-and-receipts) after confirming the receiving system accepted the fields.
