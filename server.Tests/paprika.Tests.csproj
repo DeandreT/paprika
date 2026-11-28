@@ -15,6 +15,17 @@
         </PackageReference>
     </ItemGroup>
     <ItemGroup>
-        <EmbeddedResource Include="../docs/examples/receiving-fields.json" LogicalName="receiving-fields.json" />
+        <EmbeddedResource
+            Include="../docs/examples/receiving-fields.json"
+            LogicalName="receiving-fields.json"
+        />
+        <EmbeddedResource
+            Include="../tests/fixtures/receiving/pages.json"
+            LogicalName="receiving-pages.json"
+        />
+        <EmbeddedResource
+            Include="../tests/fixtures/receiving/expected.json"
+            LogicalName="receiving-expected.json"
+        />
     </ItemGroup>
 </Project>

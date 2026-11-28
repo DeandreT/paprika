@@ -36,6 +36,9 @@ public sealed record PacketResponse(
     bool TestRun
 )
 {
+    // Extraction runs hash the entire frozen workflow, including its catalog hash.
+    public string WorkflowSha256 => ExtractionStorage.Hash(Workflow);
+
     public static PacketResponse From(Packet p) =>
         new(
             p.Id,
@@ -82,6 +85,26 @@ public static class ApiDescription
         services.AddOpenApi("v1", options =>
         {
             options.OpenApiVersion = OpenApiSpecVersion.OpenApi3_0;
+            options.AddSchemaTransformer(
+                (schema, context, _) =>
+                {
+                    if (
+                        context.JsonTypeInfo.Type == typeof(PacketResponse)
+                        && schema.Properties?.TryGetValue("workflowSha256", out var property)
+                            == true
+                        && property is OpenApiSchema digest
+                    )
+                    {
+                        schema.Required ??= new HashSet<string>();
+                        schema.Required.Add("workflowSha256");
+                        digest.ReadOnly = true;
+                        digest.Pattern = "^[0-9a-f]{64}$";
+                        digest.Description =
+                            "SHA-256 of the entire frozen workflow, as recorded on extraction runs.";
+                    }
+                    return Task.CompletedTask;
+                }
+            );
             options.AddDocumentTransformer(
                 (document, context, cancellationToken) =>
                 {

@@ -18,6 +18,7 @@ Use the following checks to distinguish working local behavior from the evidence
 | Angular, CSharpier and validated OpenAPI | `scripts/verify.ps1`, OpenAPI backend tests and Swagger Parser browser test |
 | Repeatable local packaging and recovery | `scripts/publish.ps1`, `acceptance.ps1`, `recovery-check.ps1`, `durability-check.ps1` |
 | Measured synthetic regression behavior | `scripts/evaluate.py`, `scripts/benchmark.ps1`, `docs/benchmark.md` |
+| Validate receiving fields before and after review | [Two-page fixture](../tests/fixtures/receiving/README.md), independent source labels, frozen extraction scores, saved correction counts and checked approved ZIP; `ReceivingFieldsDeliveryTests` verifies idempotent delivery |
 | Multiple versioned classification workflows | Workflow registry and pinned snapshots, Angular library/release/workflow forms, per-type splitting and sample previews; `tests/workflows.spec.ts`, `tests/workflow-ui.spec.ts`, workflow backend tests and recovery checks |
 | Selective review, independent QA and learned classification | Quality/training stores, frozen artifacts, held-out evaluation and corrected-example deduplication; quality integration tests |
 | Verified references and configured real connectors | Immutable datasets, pinned HTTP lookup bindings, folder intake/export, HTTP idempotency and business receipts; reference/connector integration tests |

@@ -1,0 +1,18 @@
+{
+  "packetId": "<packetId>",
+  "documents": [{
+    "type": "bol",
+    "pages": [
+      { "sourceId": "<sourceId>", "pageNumber": 1 },
+      { "sourceId": "<sourceId>", "pageNumber": 2 }
+    ],
+    "fields": {
+      "shipment_id": { "kind": "text", "value": "SYN-SHIP-1001" },
+      "bol": { "kind": "text", "value": "SYN-BOL-2002" },
+      "po": { "kind": "text", "value": "00003003" },
+      "carrier": { "kind": "text", "value": "Example Receivng Freight" },
+      "pickup_address": { "kind": "text", "value": "101 Example Way, Testville" },
+      "delivery_address": { "kind": "text", "value": "202 Sample Road, Testville" }
+    }
+  }]
+}

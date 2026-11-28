@@ -79,8 +79,16 @@ public sealed class OpenApiTests
                 }
             }
             var schemas = root.GetProperty("components").GetProperty("schemas");
-            var packet = schemas.GetProperty("PacketResponse").GetProperty("properties");
+            var packetSchema = schemas.GetProperty("PacketResponse");
+            var packet = packetSchema.GetProperty("properties");
             Assert.True(packet.TryGetProperty("pages", out _));
+            var digest = packet.GetProperty("workflowSha256");
+            Assert.Contains(packetSchema.GetProperty("required").EnumerateArray(), key =>
+                key.GetString() == "workflowSha256"
+            );
+            Assert.True(digest.GetProperty("readOnly").GetBoolean());
+            Assert.Equal("string", digest.GetProperty("type").GetString());
+            Assert.Equal("^[0-9a-f]{64}$", digest.GetProperty("pattern").GetString());
             Assert.False(packet.TryGetProperty("sources", out _));
             Assert.DoesNotContain("ocrJson", schemas.GetRawText());
             Assert.DoesNotContain("operationUrl", schemas.GetRawText());

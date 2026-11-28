@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "sourceName": "synthetic-receiving.pdf",
+  "sourceSha256": "a3038dd5b1198c4a5e4c51b3fed7899707dd70ab3d66cda61f33828f546a2a2f",
+  "definition": {
+    "id": "receiving-fields", "version": 1,
+    "sha256": "321dfebc231a008005324e4da1f8d3aae231130756916c7532d7f305990f332e"
+  },
+  "documents": [
+    {
+      "type": "bol",
+      "fields": [
+        {
+          "name": "shipment_id", "kind": "text", "status": "extracted", "value": "SYN-SHIP-1001",
+          "evidence": [{ "pageNumber": 1, "text": "SYN-SHIP-1001" }]
+        },
+        {
+          "name": "bol", "kind": "text", "status": "extracted", "value": "SYN-BOL-2002",
+          "evidence": [{ "pageNumber": 1, "text": "SYN-BOL-2002" }]
+        },
+        {
+          "name": "po", "kind": "text", "status": "extracted", "value": "00003003",
+          "evidence": [{ "pageNumber": 1, "text": "00003003" }]
+        },
+        {
+          "name": "carrier", "kind": "text", "status": "corrected", "value": "Example Receiving Freight",
+          "evidence": [{ "pageNumber": 1, "text": "Example Receivng Freight" }]
+        },
+        {
+          "name": "pickup_address", "kind": "text", "status": "extracted", "value": "101 Example Way, Testville",
+          "evidence": [{ "pageNumber": 2, "text": "101 Example Way, Testville" }]
+        },
+        {
+          "name": "delivery_address", "kind": "text", "status": "corrected", "value": null,
+          "evidence": [{ "pageNumber": 2, "text": "202 Sample Road, Testville" }]
+        }
+      ]
+    }
+  ]
+}
