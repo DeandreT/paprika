@@ -1,4 +1,4 @@
-# Platform expansion integration contract
+# Platform capability contract
 
 `server/PlatformCapabilities.cs` defines the optional capabilities a workflow can enable. The API and review client use the same frozen workflow configuration for a packet.
 
@@ -20,19 +20,10 @@ Module review callbacks receive connection, transaction, before/after packet and
 
 ## Retention participation
 
-Operations defines `IOperationsRetentionParticipant`:
-
-```csharp
-string Name { get; }
-string[] Tables { get; }
-string[] Blockers(SqliteConnection connection, SqliteTransaction transaction, Packet packet);
-void Purge(SqliteConnection connection, SqliteTransaction transaction, Packet packet);
-```
-
-Register a singleton implementation for module-owned tables. Return blockers for references that cannot safely be removed; delete removable packet-bound rows in the supplied transaction. Declare every owned table, including durable ledgers and training examples. Purge fails closed for unknown tables, active work, dependencies and retained history. Physical purge is separately configured and disabled by default. Logical archive is not a privacy purge. File derivatives and exported copies need explicit graph accounting.
+Register each module's tables and dependencies through the [operations retention interface](operations-platform.md#retention-participant-interface). That contract covers archive blockers, the transaction for permanent deletion and the limits of purging stored files or exported copies.
 
 ## UI and contracts
 
-Standalone panels: QualityPanelComponent, ReferencePanelComponent, OperationsPanelComponent, ExtractionPanelComponent, CasePanelComponent and FlowPanelComponent. Selectors app-quality-panel, app-reference-panel, app-operations-panel, app-extraction-panel, app-case-panel, app-flow-panel. Most accept `packetId` and `revision` and emit `refreshed`. The extraction panel takes the selected `packet` and returns the revision from a successful field correction. Global catalog actions can run without a selected packet. Main embeds panels and owns shared workflow editor preservation of capabilities.
+The quality, reference, operations, extraction, case and flow panels share the selected packet. Most accept `packetId` and `revision` and emit `refreshed`; extraction takes the selected `packet` and returns the revision after a correction. Global catalog actions work without a packet. The workflow editor must preserve capabilities it does not edit.
 
 Every API uses typed request/response metadata and named operations. No secret values in catalog, responses, snapshots or logs. Real transport acknowledgments are distinguished from business acceptance. Synthetic reference/model measurements retain explicit provenance.

@@ -330,6 +330,251 @@ public sealed class ReferenceIntegrationTests
         Assert.Equal(1, calls);
     }
 
+    [Theory]
+    [InlineData("verify before approval")]
+    [InlineData("verify after approval")]
+    [InlineData("duplicate across multiple approvals")]
+    [InlineData("legacy manual carry")]
+    [InlineData("changed alternative")]
+    [InlineData("missing revision snapshot")]
+    [InlineData("null documents")]
+    [InlineData("missing original revision")]
+    [InlineData("null candidate entry")]
+    [InlineData("malformed snapshot JSON")]
+    [InlineData("malformed lookup JSON")]
+    [InlineData("unhashable archived workflow", """{"threshold":"NaN"}""")]
+    [InlineData("unhashable archived workflow", """{"sampleRate":"Infinity"}""")]
+    [InlineData("unhashable archived workflow", """{"maximumErrorUpperBound":"-Infinity"}""")]
+    [InlineData("unanchored selection")]
+    public async Task ApprovedShipmentRecheckKeepsOnlyTheOriginalVerifiedLookup(
+        string scenario,
+        string? archivedQuality = null
+    )
+    {
+        var duplicates = scenario is not ("verify before approval" or "verify after approval");
+        var selected = new ReferenceEntry("000018", "selected", "Selected shipment");
+        var calls = 0;
+        var changed = 0;
+        await using var server = new ConnectorHttpDouble(async context =>
+        {
+            var alternative = new ReferenceEntry(
+                selected.Reference,
+                "alternative",
+                Volatile.Read(ref changed) == 0 ? "Original" : "Changed"
+            );
+            ReferenceEntry[] matches =
+                Interlocked.Increment(ref calls) == 1 || !duplicates
+                    ? [selected]
+                    : [alternative, selected];
+            await JsonSerializer.SerializeAsync(
+                context.Response.OutputStream,
+                matches,
+                Contract.Json
+            );
+        });
+        await using var app = new ReferenceFactory(server.Url);
+        using var client = app.Client();
+        var workflow = await Workflow(
+            client,
+            new("http", ConnectorId: "lookup", RequireVerified: true),
+            requireShipment: true
+        );
+        var packet = await Upload(
+            client,
+            app,
+            workflow,
+            pageText: "INVOICE\nShipment: 000018\nARTIFICIAL shipment fixture"
+        );
+        var doc = Assert.Single(packet.Documents);
+        Assert.Equal(selected.Reference, doc.BusinessReference);
+        var url = $"/api/references/packets/{packet.Id}";
+
+        async Task<ReferenceResult> Lookup()
+        {
+            using var response = await client.PostAsJsonAsync(
+                url + "/lookup",
+                new ReferenceLookupRequest(packet.Id, packet.Revision, doc.Id)
+            );
+            return Assert.Single(await Body<ReferenceResult[]>(response));
+        }
+
+        async Task AssertRelease(bool allowed)
+        {
+            var review = await Read<ReferenceReview>(
+                client,
+                $"{url}/review?revision={packet.Revision}"
+            );
+            Assert.Equal(allowed, review.AllVerified);
+            Assert.Equal(allowed, review.CanRelease);
+            using var export = await client.GetAsync($"/api/packets/{packet.Id}/export");
+            Assert.Equal(allowed ? HttpStatusCode.OK : HttpStatusCode.Conflict, export.StatusCode);
+            if (allowed)
+            {
+                var row = Assert.Single(review.Results);
+                Assert.Equal("local", row.VerifiedBy);
+                Assert.Equal(selected, Assert.Single(row.Matches));
+            }
+            else
+            {
+                var row = Assert.Single(review.Results);
+                Assert.Equal("ambiguous", row.Status);
+                Assert.Equal(
+                    ["alternative", selected.RecordId],
+                    row.Matches.Select(m => m.RecordId)
+                );
+                Assert.Null(row.VerifiedBy);
+            }
+        }
+
+        if (scenario == "verify after approval")
+            packet = await Approve(client, packet);
+        if (scenario == "legacy manual carry")
+        {
+            // Establish an edit before the lookup, while leaving the following carries untouched.
+            foreach (var value in new[] { "", selected.Reference })
+            {
+                packet.Documents[0].BusinessReference = value;
+                using var edited = await client.PutAsJsonAsync(
+                    $"/api/packets/{packet.Id}/review",
+                    new ReviewRequest(packet.Revision, packet.Documents, false)
+                );
+                packet = await Body<PacketResponse>(edited);
+            }
+        }
+        var source =
+            duplicates || scenario == "verify after approval"
+                ? await Lookup()
+                : Assert.Single(await Read<ReferenceResult[]>(client, url));
+        Assert.Equal(duplicates ? "ambiguous" : "candidate", source.Status);
+        using var verification = await client.PostAsJsonAsync(
+            url + "/verify",
+            new ReferenceVerifyRequest(
+                packet.Id,
+                packet.Revision,
+                doc.Id,
+                source.ResultHash,
+                selected.RecordId
+            )
+        );
+        var verified = await Body<ReferenceResult>(verification);
+        if (packet.Status != "approved")
+            packet = await Approve(client, packet);
+        if (duplicates)
+        {
+            // An unchanged draft and another approval create two more historical carry links.
+            using var draft = await client.PutAsJsonAsync(
+                $"/api/packets/{packet.Id}/review",
+                new ReviewRequest(packet.Revision, packet.Documents, false)
+            );
+            packet = await Body<PacketResponse>(draft);
+            packet = await Approve(client, packet);
+        }
+        if (scenario == "legacy manual carry")
+        {
+            using var c = new Microsoft.Data.Sqlite.SqliteConnection(
+                app.Services.GetRequiredService<Store>().ConnectionString
+            );
+            c.Open();
+            using var q = c.CreateCommand();
+            q.CommandText =
+                "UPDATE reference_results SET json=json_remove(json,'$.reviewedReference') WHERE packet_id=$id AND revision>=$anchor";
+            q.Parameters.AddWithValue("$id", packet.Id);
+            q.Parameters.AddWithValue("$anchor", verified.Revision);
+            Assert.Equal(4, q.ExecuteNonQuery());
+        }
+        await AssertRelease(true);
+
+        if (scenario == "changed alternative")
+            Volatile.Write(ref changed, 1);
+        if (
+            scenario
+            is "missing revision snapshot"
+                or "null documents"
+                or "missing original revision"
+                or "null candidate entry"
+                or "malformed snapshot JSON"
+                or "malformed lookup JSON"
+                or "unhashable archived workflow"
+                or "unanchored selection"
+        )
+        {
+            using var c = new Microsoft.Data.Sqlite.SqliteConnection(
+                app.Services.GetRequiredService<Store>().ConnectionString
+            );
+            c.Open();
+            using var q = c.CreateCommand();
+            q.Parameters.AddWithValue("$id", packet.Id);
+            if (scenario != "unanchored selection")
+            {
+                q.CommandText =
+                    scenario switch
+                    {
+                        "missing revision snapshot" => "DELETE FROM revisions",
+                        "null documents" =>
+                            "UPDATE revisions SET json=json_set(json,'$.documents',NULL)",
+                        "missing original revision" =>
+                            "UPDATE revisions SET json=json_remove(json,'$.revision')",
+                        "null candidate entry" =>
+                            "UPDATE revisions SET json=json_set(json,'$.identifierCandidates[0]',NULL)",
+                        "malformed snapshot JSON" => "UPDATE revisions SET json='{'",
+                        "malformed lookup JSON" => "UPDATE reference_results SET json='{'",
+                        "unhashable archived workflow" =>
+                            "UPDATE revisions SET json=json_set(json,'$.workflow.capabilities.quality',json($quality))",
+                        _ => throw new ArgumentException(
+                            "Unknown history fixture",
+                            nameof(scenario)
+                        ),
+                    } + " WHERE packet_id=$id AND revision=$revision";
+                if (archivedQuality is not null)
+                    q.Parameters.AddWithValue("$quality", archivedQuality);
+                q.Parameters.AddWithValue(
+                    "$revision",
+                    scenario == "missing original revision"
+                        ? verified.Revision
+                        : packet.Revision - 1
+                );
+            }
+            else
+            {
+                // Restating the selected record with the legacy carry hash is not proof
+                // of the lookup that offered both alternatives.
+                var selectionHash = ReferencePolicies.Hash(
+                    new
+                    {
+                        verified.PacketId,
+                        verified.Revision,
+                        verified.DocumentId,
+                        businessReference = verified.Reference,
+                        verified.Provenance,
+                        verified.DatasetHash,
+                        verified.Matches,
+                        verified.WorkflowHash,
+                    }
+                );
+                q.CommandText =
+                    "UPDATE reference_results SET json=json_set(json,'$.resultHash',$hash) WHERE packet_id=$id AND revision=$revision AND document_id=$document";
+                q.Parameters.AddWithValue("$revision", verified.Revision);
+                q.Parameters.AddWithValue("$document", verified.DocumentId);
+                q.Parameters.AddWithValue("$hash", selectionHash);
+            }
+            Assert.Equal(1, q.ExecuteNonQuery());
+        }
+        var checkedAgain = await Lookup();
+        var preserved =
+            scenario
+            is "verify before approval"
+                or "verify after approval"
+                or "duplicate across multiple approvals"
+                or "legacy manual carry";
+        Assert.Equal(preserved ? "verified" : "ambiguous", checkedAgain.Status);
+        if (!preserved)
+            Assert.Equal(
+                ["alternative", selected.RecordId],
+                checkedAgain.Matches.Select(m => m.RecordId)
+            );
+        await AssertRelease(preserved);
+    }
+
     private static async Task<ReferenceDataset> Dataset(HttpClient client, bool synthetic)
     {
         using var response = await client.PostAsJsonAsync(
@@ -347,7 +592,8 @@ public sealed class ReferenceIntegrationTests
     private static async Task<CatalogEntry> Workflow(
         HttpClient client,
         ReferencePolicy policy,
-        bool publishVersion = true
+        bool publishVersion = true,
+        bool requireShipment = false
     )
     {
         var catalog = await Read<WorkflowCatalogResponse>(client, "/api/workflows");
@@ -359,8 +605,8 @@ public sealed class ReferenceIntegrationTests
             Mode = "simulation",
             Model = "local-simulation-1",
             DefaultSplit = new("separate"),
-            IdentifierKinds = ["order"],
-            RequiredIdentifierKinds = [],
+            IdentifierKinds = requireShipment ? ["order", "shipment"] : ["order"],
+            RequiredIdentifierKinds = requireShipment ? ["shipment"] : [],
             Capabilities = new(Reference: policy),
         };
         using var created = await client.PostAsJsonAsync(
@@ -387,11 +633,12 @@ public sealed class ReferenceIntegrationTests
         HttpClient client,
         ReferenceFactory app,
         CatalogEntry workflow,
-        bool testRun = false
+        bool testRun = false,
+        string pageText = "INVOICE\nOrder: ORDER-9001\nARTIFICIAL acceptance fixture"
     )
     {
         var path = Path.Combine(app.Root, Guid.NewGuid().ToString("N") + ".pdf");
-        Pdfs.Synthetic(path, ["INVOICE\nOrder: ORDER-9001\nARTIFICIAL acceptance fixture"]);
+        Pdfs.Synthetic(path, [pageText]);
         using var multipart = new MultipartFormDataContent();
         var file = new ByteArrayContent(await File.ReadAllBytesAsync(path));
         file.Headers.ContentType = new("application/pdf");

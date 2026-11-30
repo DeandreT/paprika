@@ -42,6 +42,16 @@ public static class ReferenceEndpoints
             )
             .WithName("GetPacketReferenceResults")
             .WithOperationsPacketAccess();
+        api.MapGet(
+                "/packets/{packetId}/review",
+                (string packetId, int revision, ReferenceService references) =>
+                    PlatformReply.Run(() => references.Review(packetId, revision))
+            )
+            .WithName("GetPacketReferenceReview")
+            .WithSummary(
+                "Check reference evidence and release eligibility for the current revision."
+            )
+            .WithOperationsPacketAccess();
         api.MapPost(
                 "/packets/{packetId}/lookup",
                 async (

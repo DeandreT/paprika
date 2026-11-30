@@ -114,13 +114,19 @@ public sealed class ReferenceService
         return dataset;
     }
 
-    public ReferenceResult[] Results(string packetId)
+    public ReferenceResult[] Results(string packetId) => Results(packetId, null);
+
+    private ReferenceResult[] Results(string packetId, int? revision)
     {
         using var c = store.Open();
         using var q = c.CreateCommand();
         q.CommandText =
-            "SELECT json FROM reference_results WHERE packet_id=$id ORDER BY revision DESC,document_id";
+            "SELECT json FROM reference_results WHERE packet_id=$id"
+            + (revision is null ? "" : " AND revision=$revision")
+            + " ORDER BY revision DESC,document_id";
         q.Parameters.AddWithValue("$id", packetId);
+        if (revision is not null)
+            q.Parameters.AddWithValue("$revision", revision.Value);
         using var r = q.ExecuteReader();
         var rows = new List<ReferenceResult>();
         while (r.Read())
@@ -133,6 +139,209 @@ public sealed class ReferenceService
         if (packet.EffectiveWorkflow.Capabilities?.Reference is null)
             return;
         await LookupAsync(new(packet.Id, packet.Revision), ct, packet);
+    }
+
+    internal static string[] EligibleCandidateReferences(
+        Packet packet,
+        Document document,
+        ReferencePolicy policy
+    )
+    {
+        var shipmentRequired = packet.EffectiveWorkflow.RequiredIdentifierKinds.Contains(
+            "shipment"
+        );
+        return packet
+            .IdentifierCandidates.Where(candidate =>
+                candidate.PageIds.Any(document.PageIds.Contains)
+                && (!shipmentRequired || candidate.Kind == "shipment")
+                && (
+                    policy.IdentifierKinds is null
+                    || policy.IdentifierKinds.Contains(candidate.Kind)
+                )
+                && !string.IsNullOrWhiteSpace(candidate.Value)
+                && candidate.Value.Length <= 500
+            )
+            .Select(candidate => candidate.Value)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(20)
+            .ToArray();
+    }
+
+    private static bool IsSoleCandidate(string[] candidates, string reference) =>
+        candidates is [var value]
+        && string.Equals(value, reference, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsEligibleReference(Packet packet, Document document, ReferenceResult row)
+    {
+        if (!packet.EffectiveWorkflow.RequiredIdentifierKinds.Contains("shipment"))
+            return true;
+        if (row.ReviewedReference)
+            return row.CandidateReferences is [];
+        // An older lookup of an already-filled field recorded no candidates, even when
+        // processing had inferred the field. Reconstruct that inference from document evidence.
+        return packet.EffectiveWorkflow.Capabilities?.Reference is { } policy
+            && IsSoleCandidate(EligibleCandidateReferences(packet, document, policy), row.Reference)
+            && (
+                row.CandidateReferences is null or []
+                || IsSoleCandidate(row.CandidateReferences, row.Reference)
+            );
+    }
+
+    internal static ReferenceResult WithReviewedReferenceEvidence(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        Packet packet,
+        Document document,
+        ReferenceResult row
+    )
+    {
+        if (
+            row.ReviewedReference
+            || row.CandidateReferences is { Length: > 0 }
+            || !packet.EffectiveWorkflow.RequiredIdentifierKinds.Contains("shipment")
+            || string.IsNullOrWhiteSpace(document.BusinessReference)
+            || row.Reference != document.BusinessReference
+            || !WasReferenceReviewed(c, tx, packet, document)
+        )
+            return row;
+        return row with { ReviewedReference = true, CandidateReferences = [] };
+    }
+
+    private static bool WasReferenceReviewed(
+        SqliteConnection c,
+        SqliteTransaction? tx,
+        Packet packet,
+        Document document
+    )
+    {
+        if (packet.Revision <= 1)
+            return false;
+        // Reviews snapshot the previous document values before saving the next revision.
+        // An unchanged draft/approval is not evidence that a reviewer entered the value.
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText = """
+            SELECT revision,json FROM revisions
+            WHERE packet_id=$packet AND revision<$revision ORDER BY revision DESC
+            """;
+        q.Parameters.AddWithValue("$packet", packet.Id);
+        q.Parameters.AddWithValue("$revision", packet.Revision);
+        using var reader = q.ExecuteReader();
+        return HasEarlierEdit(
+            reader,
+            packet.Id,
+            ReferencePolicies.Hash(packet.EffectiveWorkflow),
+            document.Id,
+            document.BusinessReference
+        );
+    }
+
+    // Unlike Packet/Document's API constructors, this projection never invents IDs, an
+    // empty document list or revision 1 for a missing property in old evidence.
+    private sealed record ArchivedDocument(
+        string Id,
+        string Type,
+        string BusinessReference,
+        List<string> PageIds
+    );
+
+    private sealed record ArchivedPacket(
+        string Id,
+        int Revision,
+        string Status,
+        WorkflowSnapshot Workflow,
+        List<IdentifierCandidate> IdentifierCandidates,
+        List<ArchivedDocument> Documents
+    );
+
+    private static readonly JsonSerializerOptions EvidenceJson = new(Contract.Json)
+    {
+        RespectRequiredConstructorParameters = true,
+        RespectNullableAnnotations = true,
+    };
+
+    private static T? DecodeEvidence<T>(string json)
+        where T : class
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(json, EvidenceJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static ArchivedPacket? ReadSnapshot(
+        SqliteDataReader reader,
+        string packetId,
+        string workflowDigest
+    )
+    {
+        if (reader.IsDBNull(1))
+            return null;
+        var snapshot = DecodeEvidence<ArchivedPacket>(reader.GetString(1));
+        if (
+            snapshot is null
+            || snapshot.Id != packetId
+            || snapshot.Revision != reader.GetInt32(0)
+            || snapshot.Revision < 1
+            || snapshot.Status is not ("review" or "approved")
+            || snapshot.Workflow?.Capabilities?.Reference is not { } policy
+            || snapshot.Workflow.RequiredIdentifierKinds is null
+            || snapshot.Workflow.RequiredIdentifierKinds.Any(string.IsNullOrWhiteSpace)
+            || ReferencePolicies.Validate(policy) is not null
+            || snapshot.Documents is not { Count: > 0 }
+            || snapshot.Documents.Any(d =>
+                d is null
+                || string.IsNullOrWhiteSpace(d.Id)
+                || string.IsNullOrWhiteSpace(d.Type)
+                || d.BusinessReference is null
+                || d.PageIds is not { Count: > 0 }
+                || d.PageIds.Any(string.IsNullOrWhiteSpace)
+            )
+            || snapshot.Documents.Select(d => d.Id).Distinct().Count() != snapshot.Documents.Count
+            || snapshot.IdentifierCandidates is null
+            || snapshot.IdentifierCandidates.Any(i =>
+                i is null
+                || string.IsNullOrWhiteSpace(i.Kind)
+                || i.Value is null
+                || i.PageIds is null
+                || i.PageIds.Any(string.IsNullOrWhiteSpace)
+            )
+        )
+            return null;
+        try
+        {
+            // Web JSON can read values (such as a quoted nonfinite double) that
+            // the producer cannot write. Such a snapshot cannot prove a carry.
+            return ReferencePolicies.Hash(snapshot.Workflow) == workflowDigest ? snapshot : null;
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static bool HasEarlierEdit(
+        SqliteDataReader reader,
+        string packetId,
+        string workflowDigest,
+        string documentId,
+        string reference
+    )
+    {
+        while (reader.Read())
+        {
+            var snapshot = ReadSnapshot(reader, packetId, workflowDigest);
+            if (
+                snapshot is not null
+                && snapshot.Documents.Find(d => d.Id == documentId)?.BusinessReference != reference
+            )
+                return true;
+        }
+        return false;
     }
 
     public async Task<ReferenceResult[]> LookupAsync(
@@ -152,6 +361,7 @@ public sealed class ReferenceService
             throw new InvalidDataException("Packet has no valid pinned reference policy.");
         var rows = new List<ReferenceResult>();
         var inferredReferences = new Dictionary<string, string>();
+        var unreviewedInputs = new HashSet<string>();
         foreach (
             var doc in packet.Documents.Where(d =>
                 request.DocumentId is null || d.Id == request.DocumentId
@@ -160,23 +370,24 @@ public sealed class ReferenceService
         {
             var reference = doc.BusinessReference;
             string[] candidateReferences = [];
+            var reviewedReference = false;
+            var unsupportedReference = false;
             if (string.IsNullOrWhiteSpace(reference))
             {
-                candidateReferences = packet
-                    .IdentifierCandidates.Where(candidate =>
-                        candidate.PageIds.Any(doc.PageIds.Contains)
-                        && (
-                            policy.IdentifierKinds is null
-                            || policy.IdentifierKinds.Contains(candidate.Kind)
-                        )
-                    )
-                    .Select(candidate => candidate.Value)
-                    .Where(value => !string.IsNullOrWhiteSpace(value) && value.Length <= 500)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Take(20)
-                    .ToArray();
+                candidateReferences = EligibleCandidateReferences(packet, doc, policy);
                 if (candidateReferences.Length == 1)
                     reference = candidateReferences[0];
+            }
+            else if (packet.EffectiveWorkflow.RequiredIdentifierKinds.Contains("shipment"))
+            {
+                using var history = store.Open();
+                reviewedReference = WasReferenceReviewed(history, null, packet, doc);
+                if (!reviewedReference)
+                {
+                    unreviewedInputs.Add(doc.Id);
+                    candidateReferences = EligibleCandidateReferences(packet, doc, policy);
+                    unsupportedReference = !IsSoleCandidate(candidateReferences, reference);
+                }
             }
             ReferenceEntry[] matches = [];
             string provenance = "unavailable",
@@ -185,11 +396,15 @@ public sealed class ReferenceService
             bool synthetic = false;
             try
             {
-                if (candidateReferences.Length > 1)
+                if (unsupportedReference)
+                    status = "unavailable";
+                else if (candidateReferences.Length > 1)
                 {
                     provenance = "identifier-candidates";
                     status = "ambiguous";
                 }
+                else if (policy.Mode == "http" && string.IsNullOrWhiteSpace(reference))
+                    status = "notFound";
                 else
                 {
                     if (policy.Mode == "local")
@@ -265,38 +480,25 @@ public sealed class ReferenceService
                             or TaskCanceledException
                             or JsonException
                 ) { }
-            var identity = new
-            {
-                packetId = packet.Id,
+            var lookup = new ReferenceResult(
+                packet.Id,
                 packet.Revision,
-                documentId = doc.Id,
+                doc.Id,
                 reference,
+                status,
+                matches,
                 provenance,
                 hash,
-                matches,
+                synthetic,
+                "",
+                DateTimeOffset.UtcNow,
+                packet.EffectiveWorkflow.Hash,
+                status == "verified" ? "reference-policy:auto" : null,
                 candidateReferences,
-                documentHash = ReferencePolicies.Hash(new { doc.Type, doc.PageIds }),
-                workflowHash = packet.EffectiveWorkflow.Hash,
-            };
-            rows.Add(
-                new(
-                    packet.Id,
-                    packet.Revision,
-                    doc.Id,
-                    reference,
-                    status,
-                    matches,
-                    provenance,
-                    hash,
-                    synthetic,
-                    ReferencePolicies.Hash(identity),
-                    DateTimeOffset.UtcNow,
-                    packet.EffectiveWorkflow.Hash,
-                    status == "verified" ? "reference-policy:auto" : null,
-                    candidateReferences,
-                    ReferencePolicies.Hash(new { doc.Type, doc.PageIds })
-                )
+                ReferencePolicies.Hash(new { doc.Type, doc.PageIds }),
+                reviewedReference
             );
+            rows.Add(lookup with { ResultHash = LookupResultHash(lookup, candidateReferences) });
         }
         using var c = store.Open();
         using var tx = c.BeginTransaction();
@@ -333,12 +535,33 @@ public sealed class ReferenceService
             }
             Store.Write(c, tx, current);
         }
+        var verified = CurrentResults(
+                c,
+                tx,
+                current,
+                connectors,
+                request.DocumentId,
+                unreviewedInputs
+            )
+            .Where(row => row.Status == "verified")
+            .ToDictionary(row => row.DocumentId);
         foreach (var row in rows)
         {
+            if (verified.TryGetValue(row.DocumentId, out var previous))
+            {
+                var document = current.Documents.Single(d => d.Id == row.DocumentId);
+                if (
+                    IsCurrentLookup(current, document, row, policy)
+                    && SameVerifiedLookup(c, tx, current, previous, row)
+                )
+                    continue;
+            }
             using var q = c.CreateCommand();
             q.Transaction = tx;
-            q.CommandText =
-                "INSERT INTO reference_results VALUES($id,$revision,$document,$json) ON CONFLICT(packet_id,revision,document_id) DO UPDATE SET json=CASE WHEN json_extract(reference_results.json,'$.status')='verified' AND json_extract(reference_results.json,'$.resultHash')=json_extract(excluded.json,'$.resultHash') THEN reference_results.json ELSE excluded.json END";
+            q.CommandText = """
+                INSERT INTO reference_results VALUES($id,$revision,$document,$json)
+                ON CONFLICT(packet_id,revision,document_id) DO UPDATE SET json=excluded.json
+                """;
             q.Parameters.AddWithValue("$id", row.PacketId);
             q.Parameters.AddWithValue("$revision", row.Revision);
             q.Parameters.AddWithValue("$document", row.DocumentId);
@@ -346,8 +569,158 @@ public sealed class ReferenceService
             q.ExecuteNonQuery();
         }
         tx.Commit();
-        return Results(packet.Id).Where(r => r.Revision == packet.Revision).ToArray();
+        return Results(packet.Id, packet.Revision);
     }
+
+    // Keep this JSON shape and field order compatible with persisted lookup hashes.
+    private static string LookupResultHash(ReferenceResult lookup, string[] candidateReferences) =>
+        ReferencePolicies.Hash(
+            new
+            {
+                lookup.PacketId,
+                lookup.Revision,
+                lookup.DocumentId,
+                lookup.Reference,
+                lookup.Provenance,
+                hash = lookup.DatasetHash,
+                lookup.Matches,
+                candidateReferences,
+                lookup.DocumentHash,
+                lookup.WorkflowHash,
+            }
+        );
+
+    private static bool SameVerifiedLookup(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        Packet packet,
+        ReferenceResult previous,
+        ReferenceResult lookup
+    )
+    {
+        var selected = previous.Matches.Single(); // CurrentResults validated the verified row.
+        if (
+            previous.DatasetHash != lookup.DatasetHash
+            || previous.Synthetic != lookup.Synthetic
+            || !lookup.Matches.Where(m => m.RecordId == selected.RecordId).SequenceEqual([selected])
+        )
+            return false;
+        if (previous.ResultHash == lookup.ResultHash)
+            return true;
+
+        // Verify leaves the full lookup hash intact when it narrows Matches to the selected
+        // record. Review carries have a different hash that binds only the selection. Follow
+        // each unchanged revision back to a lookup that actually saw the complete match set.
+        if (previous.ResultHash == LookupResultHash(lookup, previous.CandidateReferences ?? []))
+            return true;
+        if (previous.Revision <= 1 || previous.ResultHash != CarriedResultHash(previous))
+            return false;
+        var workflowDigest = ReferencePolicies.Hash(packet.EffectiveWorkflow);
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText = """
+            SELECT s.revision,s.json,r.json FROM revisions s
+            LEFT JOIN reference_results r ON r.packet_id=s.packet_id AND r.revision=s.revision AND r.document_id=$document
+            WHERE s.packet_id=$id AND s.revision<$revision ORDER BY s.revision DESC
+            """;
+        q.Parameters.AddWithValue("$id", packet.Id);
+        q.Parameters.AddWithValue("$revision", previous.Revision);
+        q.Parameters.AddWithValue("$document", previous.DocumentId);
+        using var reader = q.ExecuteReader();
+        var expectedRevision = previous.Revision - 1;
+        var needsEarlierEdit = false;
+        while (reader.Read())
+        {
+            var snapshot = ReadSnapshot(reader, packet.Id, workflowDigest);
+            if (
+                snapshot is null
+                || snapshot.Revision != expectedRevision
+                || reader.IsDBNull(2)
+                || snapshot.Documents.Find(d => d.Id == lookup.DocumentId) is not { } document
+                || DecodeEvidence<ReferenceResult>(reader.GetString(2))
+                    is not { Status: "verified" } parent
+            )
+                return false;
+            // A legacy manual value may have no bit. All links through the anchor have
+            // the same document value, so a single earlier edit must precede the anchor.
+            if (
+                previous.ReviewedReference
+                && !parent.ReviewedReference
+                && parent.CandidateReferences is null or []
+            )
+            {
+                parent = parent with { ReviewedReference = true, CandidateReferences = [] };
+                needsEarlierEdit = true;
+            }
+            var historical = new Packet
+            {
+                Id = snapshot.Id,
+                Revision = snapshot.Revision,
+                Workflow = snapshot.Workflow,
+                IdentifierCandidates = snapshot.IdentifierCandidates,
+            };
+            var historicalDocument = new Document
+            {
+                Id = document.Id,
+                Type = document.Type,
+                BusinessReference = document.BusinessReference,
+                PageIds = document.PageIds,
+            };
+            if (
+                !IsCurrentLookup(
+                    historical,
+                    historicalDocument,
+                    parent,
+                    snapshot.Workflow.Capabilities!.Reference!
+                )
+                || parent.Reference != previous.Reference
+                || parent.DocumentHash != previous.DocumentHash
+                || parent.WorkflowHash != previous.WorkflowHash
+                || parent.Provenance != previous.Provenance
+                || parent.DatasetHash != previous.DatasetHash
+                || parent.Synthetic != previous.Synthetic
+                || parent.VerifiedBy != previous.VerifiedBy
+                || parent.ReviewedReference != previous.ReviewedReference
+                || !(parent.CandidateReferences ?? []).SequenceEqual(
+                    previous.CandidateReferences ?? []
+                )
+                || !parent.Matches.SequenceEqual(previous.Matches)
+            )
+                return false;
+            var atSourceRevision = lookup with { Revision = expectedRevision };
+            if (
+                parent.ResultHash
+                == LookupResultHash(atSourceRevision, parent.CandidateReferences ?? [])
+            )
+                return !needsEarlierEdit
+                    || HasEarlierEdit(
+                        reader,
+                        packet.Id,
+                        workflowDigest,
+                        document.Id,
+                        lookup.Reference
+                    );
+            if (parent.ResultHash != CarriedResultHash(parent))
+                return false;
+            expectedRevision--;
+        }
+        return false;
+    }
+
+    private static string CarriedResultHash(ReferenceResult row) =>
+        ReferencePolicies.Hash(
+            new
+            {
+                row.PacketId,
+                row.Revision,
+                row.DocumentId,
+                businessReference = row.Reference,
+                row.Provenance,
+                row.DatasetHash,
+                row.Matches,
+                row.WorkflowHash,
+            }
+        );
 
     public ReferenceResult Verify(ReferenceVerifyRequest request, string? actor = null)
     {
@@ -362,33 +735,30 @@ public sealed class ReferenceService
             && operations?.ValidateReview(c, tx, packet, actor) is string claimError
         )
             throw new InvalidOperationException(claimError);
-        var row = Results(packet.Id)
-            .SingleOrDefault(r =>
-                r.Revision == request.Revision && r.DocumentId == request.DocumentId
-            )
-            ?? throw new InvalidOperationException("Lookup first.");
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText =
+            "SELECT json FROM reference_results WHERE packet_id=$id AND revision=$revision AND document_id=$document";
+        q.Parameters.AddWithValue("$id", packet.Id);
+        q.Parameters.AddWithValue("$revision", request.Revision);
+        q.Parameters.AddWithValue("$document", request.DocumentId);
+        if (q.ExecuteScalar() is not string json)
+            throw new InvalidOperationException("Lookup first.");
+        var row = JsonSerializer.Deserialize<ReferenceResult>(json, Contract.Json)!;
         var doc = packet.Documents.SingleOrDefault(d => d.Id == request.DocumentId);
         var policy = packet.EffectiveWorkflow.Capabilities?.Reference;
-        if (
-            policy?.Mode == "http"
-            && (
-                policy.ConnectorBindingHash is null
-                || policy.ConnectorBindingHash != connectors.BindingHash(policy.ConnectorId!)
-                || row.Provenance
-                    != "http:"
-                        + policy.ConnectorId
-                        + ":"
-                        + connectors.BindingHash(policy.ConnectorId!)
-            )
-        )
+        if (doc is not null)
+            row = WithReviewedReferenceEvidence(c, tx, packet, doc, row);
+        if (policy is not null && !ReferencePolicies.IsCurrentBinding(c, tx, policy, connectors))
             throw new InvalidOperationException(
                 "Lookup destination configuration changed. Run lookup again."
             );
         if (
             doc is null
-            || doc.BusinessReference != row.Reference
-            || row.DocumentHash != ReferencePolicies.Hash(new { doc.Type, doc.PageIds })
-            || row.WorkflowHash != packet.EffectiveWorkflow.Hash
+            || string.IsNullOrWhiteSpace(doc.BusinessReference)
+            || policy is null
+            || ReferencePolicies.Validate(policy) is not null
+            || !IsCurrentLookup(packet, doc, row, policy)
             || row.ResultHash != request.ResultHash
             || row.Matches.Count(m => m.RecordId == request.RecordId) != 1
             || row.Status == "unavailable"
@@ -400,14 +770,9 @@ public sealed class ReferenceService
             Matches = row.Matches.Where(m => m.RecordId == request.RecordId).ToArray(),
             VerifiedBy = actor,
         };
-        using var q = c.CreateCommand();
-        q.Transaction = tx;
         q.CommandText =
             "UPDATE reference_results SET json=$json WHERE packet_id=$id AND revision=$revision AND document_id=$document";
         q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(row, Contract.Json));
-        q.Parameters.AddWithValue("$id", row.PacketId);
-        q.Parameters.AddWithValue("$revision", row.Revision);
-        q.Parameters.AddWithValue("$document", row.DocumentId);
         q.ExecuteNonQuery();
         tx.Commit();
         return row;
@@ -438,43 +803,206 @@ public sealed class ReferenceService
         Packet packet,
         bool allowSynthetic = false,
         ConnectorCatalog? config = null
-    )
+    ) => AllVerified(packet, CurrentResults(c, tx, packet, config), allowSynthetic);
+
+    public ReferenceReview Review(string packetId, int revision)
     {
-        var policy = packet.EffectiveWorkflow.Capabilities?.Reference;
-        if (
-            policy is null
-            || packet.Documents.Count == 0
-            || !ReferencePolicies.IsCurrentBinding(c, tx, policy, config)
-        )
-            return false;
+        using var c = store.Open();
+        using var tx = c.BeginTransaction(deferred: true);
+        var packet = Store.Read(c, tx, packetId)
+            ?? throw new KeyNotFoundException("Packet not found.");
+        if (packet.Revision != revision)
+            throw new InvalidOperationException("Revision changed.");
+
+        var results = CurrentResults(c, tx, packet, connectors);
+        var verified = AllVerified(packet, results, allowSynthetic: true);
+        var blocker =
+            packet.Status == "approved"
+                ? PlatformReleaseGate.Blocker(c, tx, packet, connectors, verified)?.Kind
+                : "approval";
         using var q = c.CreateCommand();
         q.Transaction = tx;
         q.CommandText =
-            "SELECT json FROM reference_results WHERE packet_id=$id AND revision=$revision";
+            "SELECT DISTINCT document_id FROM reference_results WHERE packet_id=$id AND revision<=$revision AND CASE WHEN json_valid(json) THEN json_extract(json,'$.status') END='verified' ORDER BY document_id";
+        q.Parameters.AddWithValue("$id", packetId);
+        q.Parameters.AddWithValue("$revision", revision);
+        using var reader = q.ExecuteReader();
+        var documents = packet.Documents.Select(d => d.Id).ToHashSet();
+        var previouslyVerified = new List<string>();
+        while (reader.Read())
+            if (documents.Contains(reader.GetString(0)))
+                previouslyVerified.Add(reader.GetString(0));
+        return new(
+            packetId,
+            revision,
+            blocker is null,
+            verified,
+            blocker,
+            previouslyVerified.ToArray(),
+            results
+        );
+    }
+
+    // CurrentResults yields at most one row per current document, using the database key,
+    // not the serialized document ID, to identify its owner.
+    private static bool AllVerified(
+        Packet packet,
+        ReferenceResult[] results,
+        bool allowSynthetic
+    ) =>
+        results.Length > 0
+        && results.Length == packet.Documents.Count
+        && results.All(r => r.Status == "verified" && (allowSynthetic || !r.Synthetic));
+
+    private static ReferenceResult[] CurrentResults(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        Packet packet,
+        ConnectorCatalog? config,
+        string? documentId = null,
+        IReadOnlySet<string>? unreviewedInputs = null
+    )
+    {
+        var policy = packet.EffectiveWorkflow.Capabilities?.Reference;
+        if (policy is null || packet.Documents.Count == 0)
+            return [];
+        var currentBinding =
+            ReferencePolicies.Validate(policy) is null
+            && ReferencePolicies.IsCurrentBinding(c, tx, policy, config);
+        var documents = packet.Documents.ToDictionary(d => d.Id);
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText =
+            "SELECT document_id,json FROM reference_results WHERE packet_id=$id AND revision=$revision"
+            + (documentId is null ? "" : " AND document_id=$document")
+            + " ORDER BY document_id";
         q.Parameters.AddWithValue("$id", packet.Id);
         q.Parameters.AddWithValue("$revision", packet.Revision);
-        using var reader = q.ExecuteReader();
-        var rows = new List<ReferenceResult>();
-        while (reader.Read())
-            rows.Add(
-                JsonSerializer.Deserialize<ReferenceResult>(reader.GetString(0), Contract.Json)!
-            );
+        if (documentId is not null)
+            q.Parameters.AddWithValue("$document", documentId);
+        var stored = new List<(Document Document, ReferenceResult Row)>();
+        using (var reader = q.ExecuteReader())
+        {
+            while (reader.Read())
+                if (
+                    documents.TryGetValue(reader.GetString(0), out var document)
+                    && JsonSerializer.Deserialize<ReferenceResult>(
+                        reader.GetString(1),
+                        Contract.Json
+                    )
+                        is { } row
+                )
+                    stored.Add((document, row));
+        }
+        return stored
+            .Select(item =>
+            {
+                if (currentBinding)
+                {
+                    // Lookup already checked these inputs for this revision. A negative
+                    // answer grants no manual override; the local candidate must still qualify.
+                    var row =
+                        unreviewedInputs?.Contains(item.Document.Id) == true
+                            ? item.Row
+                            : WithReviewedReferenceEvidence(c, tx, packet, item.Document, item.Row);
+                    if (IsCurrentLookup(packet, item.Document, row, policy))
+                        return row;
+                }
+                return new ReferenceResult(
+                    packet.Id,
+                    packet.Revision,
+                    item.Document.Id,
+                    item.Document.BusinessReference,
+                    "stale",
+                    [],
+                    "",
+                    "",
+                    false,
+                    "",
+                    item.Row.At,
+                    CandidateReferences: []
+                );
+            })
+            .ToArray();
+    }
+
+    private static bool IsCurrentLookup(
+        Packet packet,
+        Document document,
+        ReferenceResult row,
+        ReferencePolicy policy
+    )
+    {
+        if (
+            row.PacketId != packet.Id
+            || row.Revision != packet.Revision
+            || row.DocumentId != document.Id
+            || row.DocumentHash != ReferencePolicies.Hash(new { document.Type, document.PageIds })
+            || string.IsNullOrWhiteSpace(row.WorkflowHash)
+            || row.WorkflowHash != packet.EffectiveWorkflow.Hash
+            || string.IsNullOrWhiteSpace(row.ResultHash)
+            || row.Matches is null
+        )
+            return false;
+
+        var blankDocument = string.IsNullOrWhiteSpace(document.BusinessReference);
+        var choices = row.CandidateReferences ?? [];
+        // A lookup may suggest a single extracted value for an empty field without saving it.
+        // Such a suggestion can be shown, but never counts as a verified document.
+        if (
+            row.Reference != document.BusinessReference
+            && !(
+                blankDocument && row.Status != "verified" && IsSoleCandidate(choices, row.Reference)
+            )
+        )
+            return false;
+        var blank = string.IsNullOrWhiteSpace(row.Reference);
+        if (!blank && !IsEligibleReference(packet, document, row))
+            return false;
+        if (choices.Length > 0 || blankDocument)
+        {
+            var eligible = EligibleCandidateReferences(packet, document, policy);
+            if (!choices.SequenceEqual(eligible, StringComparer.Ordinal))
+                return false;
+        }
+        if (row.Provenance == "identifier-candidates")
+            return blank
+                && row.Status == "ambiguous"
+                && choices.Length > 1
+                && row.Matches.Length == 0;
+        if (row.Provenance == "unavailable")
+            return row.Matches.Length == 0
+                && (
+                    row.Status == "unavailable"
+                    || (blank && policy.Mode == "http" && row.Status == "notFound")
+                );
+
         var provenance =
             policy.Mode == "http"
-                ? "http:" + policy.ConnectorId + ":" + policy.ConnectorBindingHash
+                ? $"http:{policy.ConnectorId}:{policy.ConnectorBindingHash}"
                 : $"local:{policy.DatasetId}:{policy.DatasetVersion}";
-        return packet.Documents.All(doc =>
-            rows.Any(row =>
-                row.DocumentId == doc.Id
-                && row.DocumentHash == ReferencePolicies.Hash(new { doc.Type, doc.PageIds })
-                && row.Reference == doc.BusinessReference
-                && row.WorkflowHash == packet.EffectiveWorkflow.Hash
-                && row.Status == "verified"
-                && (allowSynthetic || !row.Synthetic)
-                && row.Provenance == provenance
-                && (policy.Mode != "local" || row.DatasetHash == policy.DatasetHash)
+        if (
+            row.Provenance != provenance
+            || (policy.Mode == "local" && row.DatasetHash != policy.DatasetHash)
+        )
+            return false;
+        if (row.Status == "notFound")
+            return row.Matches.Length == 0;
+        if (
+            blank
+            || row.Matches.Any(m =>
+                m is null
+                || string.IsNullOrWhiteSpace(m.RecordId)
+                || !string.Equals(m.Reference, row.Reference, StringComparison.OrdinalIgnoreCase)
             )
-        );
+        )
+            return false;
+        return row.Status switch
+        {
+            "verified" or "candidate" => row.Matches.Length == 1,
+            "ambiguous" => row.Matches.Length > 1,
+            _ => false,
+        };
     }
 
     public static void OnReview(
@@ -489,6 +1017,7 @@ public sealed class ReferenceService
             before.EffectiveWorkflow.Hash != after.EffectiveWorkflow.Hash
             || before.Id != after.Id
             || before.Revision == after.Revision
+            || before.EffectiveWorkflow.Capabilities?.Reference is not { } policy
         )
             return;
         ReferencePolicies.Initialize(c, tx);
@@ -506,40 +1035,26 @@ public sealed class ReferenceService
             );
         reader.Close();
         foreach (
-            var row in rows.Where(row =>
+            var stored in rows.Where(row =>
                 row.Status == "verified" && row.WorkflowHash == before.EffectiveWorkflow.Hash
             )
         )
         {
-            var original = before.Documents.SingleOrDefault(doc => doc.Id == row.DocumentId);
-            var updated = after.Documents.SingleOrDefault(doc => doc.Id == row.DocumentId);
+            var original = before.Documents.SingleOrDefault(doc => doc.Id == stored.DocumentId);
+            var updated = after.Documents.SingleOrDefault(doc => doc.Id == stored.DocumentId);
+            if (original is null || updated is null)
+                continue;
+            var row = WithReviewedReferenceEvidence(c, tx, before, original, stored);
             if (
-                original is null
-                || updated is null
+                string.IsNullOrWhiteSpace(updated.BusinessReference)
+                || !IsCurrentLookup(before, original, row, policy)
                 || original.Type != updated.Type
                 || original.BusinessReference != updated.BusinessReference
                 || row.Reference != updated.BusinessReference
                 || !original.PageIds.SequenceEqual(updated.PageIds)
             )
                 continue;
-            var carried = row with
-            {
-                Revision = after.Revision,
-                ResultHash = ReferencePolicies.Hash(
-                    new
-                    {
-                        packetId = after.Id,
-                        after.Revision,
-                        documentId = updated.Id,
-                        updated.BusinessReference,
-                        row.Provenance,
-                        row.DatasetHash,
-                        row.Matches,
-                        workflowHash = after.EffectiveWorkflow.Hash,
-                    }
-                ),
-                At = DateTimeOffset.UtcNow,
-            };
+            var carried = row with { Revision = after.Revision, At = DateTimeOffset.UtcNow };
             using var write = c.CreateCommand();
             write.Transaction = tx;
             write.CommandText =
@@ -549,7 +1064,13 @@ public sealed class ReferenceService
             write.Parameters.AddWithValue("$document", updated.Id);
             write.Parameters.AddWithValue(
                 "$json",
-                JsonSerializer.Serialize(carried, Contract.Json)
+                JsonSerializer.Serialize(
+                    carried with
+                    {
+                        ResultHash = CarriedResultHash(carried),
+                    },
+                    Contract.Json
+                )
             );
             write.ExecuteNonQuery();
         }
@@ -567,6 +1088,7 @@ public sealed class ReferenceService
                 row.Revision == packet.Revision
                 && row.WorkflowHash == packet.EffectiveWorkflow.Hash
                 && row.Status is "candidate" or "verified"
+                && !string.IsNullOrWhiteSpace(row.Reference)
                 && row.Matches.Length == 1
                 && (policy.Mode != "local" || row.DatasetHash == policy.DatasetHash)
             )
@@ -583,6 +1105,7 @@ public sealed class ReferenceService
             );
             if (
                 row is not null
+                && IsEligibleReference(packet, document, row)
                 && string.Equals(
                     row.Reference,
                     row.Matches[0].Reference,

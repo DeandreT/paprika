@@ -5,9 +5,9 @@ import { HttpClient, HttpErrorResponse } from "@angular/common/http";
 import { firstValueFrom } from "rxjs";
 
 interface Identity { name: string; roles: string[]; workflows: string[]; administrator: boolean; }
-interface Session { mode: string; authenticated: boolean; identity: Identity | null; }
+export interface Session { mode: string; authenticated: boolean; identity: Identity | null; }
 interface TaskEvent { at: string; actor: string; action: string; revision: number; outcome: string | null; }
-interface ReviewTask { id: string; packetId: string; workflowId: string; packetRevision: number; revision: number; state: string; priority: number; createdAt: string; dueAt: string; claimedBy: string | null; leaseUntil: string | null; outcome: string | null; history: TaskEvent[]; }
+export interface ReviewTask { id: string; packetId: string; workflowId: string; packetRevision: number; revision: number; state: string; priority: number; createdAt: string; dueAt: string; claimedBy: string | null; leaseUntil: string | null; outcome: string | null; history: TaskEvent[]; }
 interface Stats { total: number; available: number; claimed: number; completed: number; overdue: number; }
 interface Candidate { packetId: string; revision: number; eligible: boolean; reasons: string[]; }
 interface Retention { policy: { minimumAgeDays: number; executionEnabled: boolean }; executionMode: string; candidates: Candidate[]; }

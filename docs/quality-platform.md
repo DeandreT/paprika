@@ -1,16 +1,6 @@
 # Quality routing, independent QA and local text training
 
-These additive modules retain manual approval unless an explicitly configured workflow passes every automation gate. Local training is a real multinomial Naive Bayes text classifier. It is not OCR, handwriting recognition, visual recognition, or a claim of production accuracy.
-
-## Integration
-
-- Register `services.AddQualityPlatform()` and map `app.MapQualityPlatform()`. Resolve `QualityStore` once after application build to initialize its tables before catalog mutations.
-- Freeze model references inside the existing catalog transaction with `TrainingPlatform.Freeze(connection, transaction, reference)`. Validate shape using `QualityPolicy.Validate(policy)` / `TrainingPlatform.Validate(reference)` and complete automation prerequisites using `QualityValidation.Validate(policy, frozenReference)`. Preserve null capabilities and historical hashes.
-- Frozen `TrainingModelRef` includes ID, artifact hash, complete serialized parameters/evaluation and approval state. Catalog freeze ignores caller approval and reads server-retained approval. Runtime resolves the embedded checksum-verified artifact, not the current training catalog. Old snapshots therefore survive model-table changes. Do not permit arbitrary client-supplied frozen artifacts to bypass freeze.
-- Call `TrainingStore.Apply(packet)` after text acquisition/classification but before `WorkflowAssembly.Assemble`. This replaces page type/scores with the frozen trained classifier and records per-page model checkpoints. Existing OCR/scanned-text limitations remain. Obsolete heuristic type/boundary notices are removed; unresolved missing-text warnings remain.
-- Call `QualityStore.Route(packet, blockers)` after extraction/reference/flow validation. It computes a decision without persisting approval or QA. Main supplies unresolved external validation blockers; missing required field/reference acceptance must not be inferred solely from a classifier score. Use the returned `AutoApprove` to choose approved versus review. Inside the final packet/artifact transaction call `QualityStore.OnProcessed(c,tx,packet,decision)` to save the routing result and create QA only for the finalized approved snapshot. Preserve normal cancellation/concurrency protection. This hook never captures machine predictions as reviewer training labels.
-- Inside the review transaction call `QualityStore.OnReview(c,tx,before,after,serverActor)`. It captures approved page labels/text into the workflow's review collection when applicable and independently samples the approved revision for QA. Test/demo samples carry synthetic provenance. Simulation mode alone does not imply synthetic source data.
-- `QualityPanelComponent` (`app-quality-panel`) accepts `packetId`, `revision`; emits `refreshed`. With empty packet ID it exposes global dataset/model/draft-policy actions.
+Manual approval is the default. To automate a subset of packets, train a local multinomial Naive Bayes **text** classifier, evaluate it on independent data, then apply a workflow policy with independent QA. Training does not read images.
 
 ## Policy
 
@@ -29,23 +19,23 @@ Example conservative draft settings:
 5. Deterministic `separate` or complete `fixed` splitting. Text classification evaluation does not establish probabilistic document-boundary accuracy.
 6. An operational packet, not a test/demo run or deliberate synthetic-evaluation policy. Synthetic artifacts cannot enable automated approval.
 
-Real authorized paperwork may be processed offline in simulation mode and then classified by the trained model. This can pass the gates; raw simulation rules cannot. Synthetic evaluation policies remain manual and never authorize operational delivery. Any downstream delivery path must also enforce the shared synthetic/test provenance restrictions.
+Authorized real paperwork processed in Simulation with a trained model can pass these gates. Raw simulation rules cannot. Synthetic evaluation remains manual and cannot authorize operational delivery.
 
 ## Choose a training dataset
 
 In **Platform tools → Quality and training**, open **Quality, independent QA and trained text models**. Choose an existing classifier dataset or create one. Import a JSON array of labeled examples into that selection, inspect its members, then choose **Train and evaluate**. Use at least two labels with distinct text. Workflow attachment and publication are separate actions.
 
-Each dataset has a permanent ID. Example IDs are immutable **within** a dataset. The same ID or text can occur in another dataset with a different label; only members of the selected dataset participate in deduplication, evaluation and training. Re-importing identical rows within a dataset is safe; conflicting content fails the entire batch. The Legacy dataset (ID `default`) contains pre-upgrade examples. Its name is reserved. The original import, list and train routes continue to target only Legacy.
+Example IDs are immutable **within** a dataset. Identical reimports are safe; conflicting content fails the batch. Other datasets can use the same IDs or texts with different labels. Only the selected dataset is deduplicated, evaluated and trained. The reserved **Legacy** dataset (`default`) holds pre-upgrade examples and is the target of the original routes.
 
-Dataset names are unique without regard to case. Creating an existing name returns `409`; refresh the dataset list to select it. Renaming checks the name the operator last saw. A stale rename returns `409`, while repeating an already-applied rename succeeds. Training runs on one consistent snapshot. Repeating it creates another model record with the same artifact hash when the dataset contents, dataset name and threshold are unchanged.
+Names are unique ignoring case. On `409` for an existing name or stale rename, refresh the list; repeating a completed rename succeeds. Retraining the same contents, name and threshold creates a new record with the same artifact hash.
 
-New model artifacts record the dataset ID and name as they were at training time. `datasetExampleCount` and `datasetSnapshotHash` describe **all** members before deduplication, including their IDs and provenance. The existing `datasetHash` still describes the unique labeled texts used for splitting. Renaming the dataset or importing more examples cannot change the model's parameters, recorded provenance or hash. Older artifacts remain byte-compatible, with no new provenance fields inserted. See [training API routes and request bodies](api.md#local-page-type-classifier-datasets).
+Artifacts retain the training-time dataset ID and name. `datasetExampleCount` and `datasetSnapshotHash` cover **all** members, IDs and provenance; `datasetHash` covers unique labeled texts used for splitting. Later imports or renames cannot change an artifact. Older artifacts lack the new provenance fields. See the [training API](api.md#local-page-type-classifier-datasets).
 
 ### Collect human-approved page labels
 
-On a saved workflow draft, choose the **review collection** separately from the trained model. Set it to a dataset to send future approved examples there, even if the classifier was trained elsewhere. The workflow freezes the target ID at publication; renaming the target does not redirect any packets. An explicit empty or unknown target is rejected. Approved examples from test runs and demo packets stay synthetic when reprocessed, even in live mode. Listing, exporting and training also check the packet ancestry of older captured approvals. If that ancestry is missing or cyclic, the example is treated as synthetic. Automatic approvals never provide training labels.
+Choose a **review collection** on the saved draft. Its ID is frozen at publication, independently of the training dataset. Renames cannot redirect labels; empty or unknown IDs are rejected. Only human approvals contribute labels. Test/demo ancestry stays synthetic even on live reprocessing. Listing, exporting and training treat older examples with missing or cyclic ancestry as synthetic.
 
-Without an explicit review collection, existing workflows (no model, a historical model or a Legacy-trained model) continue capturing human approvals into Legacy. A workflow using a model from a **named** dataset collects **nothing** until a target is explicitly selected. Importing examples, choosing a dataset in the panel, training a model or collecting reviews does not retrain a model, publish a draft or change a packet's frozen classifier.
+Without a target, workflows with no model, a historical model or a Legacy model collect into Legacy; workflows with a **named** dataset model collect **nothing**. Collecting labels does not retrain or publish a model or change an accepted packet.
 
 ## Data, evaluation and approval
 
@@ -88,7 +78,7 @@ Training accepts `{ name, threshold }`. Each normalized identical-text group occ
 
 `POST /api/training/models/{id}/approve` accepts `{ hash }` and records the server-resolved approver. Synthetic or unevaluated artifacts cannot be approved. Approval is separate from meeting a particular quality policy's minimum samples/error bound. `POST /api/training/freeze` embeds the exact retained artifact; `POST /api/quality/validate` validates/freeze-checks a proposed policy/model pair. GET examples/models is administrative because text and token weights can contain sensitive business information.
 
-The panel can import JSON examples, train, inspect evaluation, approve eligible artifacts, configure quality/model settings on a saved workflow draft, inspect frozen QA snapshots, and complete QA. Quality settings use labeled mode, threshold, sampling, evaluation and reviewer controls; JSON is optional advanced editing. Publishing remains in the workflow manager. Unrelated capability settings are preserved.
+Set mode, threshold, sampling, evaluation and reviewer controls on the saved draft. JSON editing is optional; publish from the workflow manager.
 
 ## Independent QA
 
@@ -102,6 +92,9 @@ Routing results can be recomputed for the same processing revision; QA snapshots
 
 Owned tables in `jobs.sqlite`: `quality_decisions`, `quality_qa`, `training_datasets`, `training_examples`, `training_models`, `training_predictions`. `QualityRetentionParticipant` registers them for retention. Packet-bound routing/QA/checkpoints and untrained examples can be purged transactionally. If retained models coexist with examples linked to a packet, physical purge is conservatively blocked: trained token weights and frozen model snapshots require privacy review, not merely deleting original text. Global models/examples without packet links remain separate explicitly managed records. No background deletion is enabled.
 
-## Validation evidence
+## Integration
 
-The 13 focused backend tests passed using an isolated artifacts directory. Coverage includes uncalibrated defaults, deterministic independent sampling, real-provenance gate execution in an isolated artificial fixture, synthetic/test blocking, boundary/external blockers, duplicate-text leakage prevention, small-data unevaluated state, hash freeze and frozen approval stability, immutable examples, rollback of review capture, independent QA, revision-safe failure handling and retention blockers. Artificial fixtures marked real solely to exercise validation branches are isolated disposable test data and establish no real-world accuracy or delivery authorization.
+- Register `AddQualityPlatform()`, map `MapQualityPlatform()` and initialize `QualityStore` before catalog writes. `QualityPanelComponent` accepts `packetId` and `revision`, emits `refreshed` and supports global actions without a packet.
+- In the catalog transaction, use `QualityPolicy.Validate`, `TrainingPlatform.Validate`, `TrainingPlatform.Freeze` and `QualityValidation.Validate`. Freeze the retained ID, hash, parameters, evaluation and **server** approval in `TrainingModelRef`; runtime uses that verified snapshot. Preserve null capabilities and historical hashes.
+- After reading and classifying pages, call `TrainingStore.Apply` before assembly. It checkpoints the replacement types/scores, removing obsolete heuristic warnings but retaining missing-text warnings.
+- After extraction, references and flow validation, pass all unresolved blockers to `QualityStore.Route`. Apply its `AutoApprove` decision and call `OnProcessed` inside packet finalization to persist routing and sample the approved snapshot. `OnReview` records eligible human labels and samples QA inside the review transaction using the server actor.

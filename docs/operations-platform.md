@@ -12,7 +12,7 @@ app.UseOperationsPlatform();
 api.MapOperationsPlatform(); // api is the /api RouteGroupBuilder
 ```
 
-Place the operations middleware after routing and the application's host/origin/request-header safety middleware, before API handlers. Program wires these hooks. All writes require `X-paprika: 1` (the legacy marker remains accepted; see [rename notes](renaming.md)).
+Place the operations middleware after routing and host/origin/request-header checks, before API handlers. Writes require `X-paprika: 1`; the [legacy marker](recovery.md#upgrade-from-paperworkclassifier) is also accepted.
 
 Shared configuration uses the standard ASP.NET configuration hierarchy. A non-secret example:
 
@@ -124,7 +124,7 @@ Physical deletion is real but deliberately narrow. It requires an already archiv
 
 The database and filesystem are not a distributed transaction. A durable `permanent deletion requested` audit is committed before deletion; dependencies are checked again in a write transaction immediately before file removal. If interrupted or filesystem deletion fails, the archived packet metadata/request audit remains and an administrator can retry after investigating. A partially removed original cannot be restored by rolling back SQLite. Backups, external exports, delivery snapshots, provider copies, filesystem recovery and retained audit/task text are not erased by this operation. Do not describe it as comprehensive privacy purge.
 
-Module graph extension:
+### Retention participant interface
 
 ```csharp
 public interface IOperationsRetentionParticipant {
@@ -135,10 +135,8 @@ public interface IOperationsRetentionParticipant {
 }
 ```
 
-Register participants as `IOperationsRetentionParticipant` singletons. Table ownership must be exhaustive. `Blockers` runs for archive and physical purge under the caller's write transaction; it must protect active/in-progress, case, document-history, training-evidence and other dependencies. `Purge` performs only module-owned database changes in that same transaction, must not commit it, and must not delete unrelated files or external resources. Unknown table ownership blocks physical purge rather than guessing safety.
+Register participants as `IOperationsRetentionParticipant` singletons. Declare every owned table, including durable ledgers and training examples. `Blockers` runs for archive and physical purge under the caller's write transaction; it must protect active work, cases, document history, training evidence and other dependencies, including file derivatives and exported copies. `Purge` removes only the module's eligible packet-bound rows in that same transaction. It must not commit the transaction or delete unrelated files or external resources. Unknown table ownership blocks physical purge.
 
 ## Validation
 
-`OperationsPlatformTests` and `OperationsApiTests` cover configured/ASP.NET auth boundaries, protected cookie sign-in/sign-out, filtered packet/catalog lists, legacy source/history/export boundaries, concurrent claim races, stale revisions/lease expiry, priority/SLA ordering, review completion/reopening, transactional recovery guards and unsafe retention candidates. Tests use synthetic fixtures and a transport that forbids external requests. Build artifacts and test data are isolated beneath `%LOCALAPPDATA%/Temp/opencode/operations-tests`.
-
-`tests/platform-operations.spec.ts` covers the local team panel queue, claim/renew/release, history, retention preview and phone-width layout. Shared browser sign-in behavior is covered through the isolated API factory rather than requiring reusable credentials in browser test configuration.
+Run `dotnet test server.Tests --filter "FullyQualifiedName~OperationsPlatformTests|FullyQualifiedName~OperationsApiTests"` for shared access, claims and retention. The local queue UI is covered by `platform-operations.spec.ts` in the browser suite.

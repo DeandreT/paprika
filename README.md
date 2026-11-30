@@ -23,7 +23,8 @@ On later runs, omit `-Install`. Press **Ctrl+C** to stop both the API and the we
 
 ## Documentation
 
-[Browse the task guides](docs/README.md) to configure a workflow, connect live providers, use the API or operate an installation.
+- [Start with the task guides](docs/README.md) for packet review, workflow setup, API integration, operations or development.
+- [Packet processing diagram: from intake to approved output](docs/workflows-contract.md#packet-processing-path) follows one packet through the worker, review and reference checks, PDF or ZIP download, and optional connector delivery.
 
 ## License
 

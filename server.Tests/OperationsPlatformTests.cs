@@ -194,6 +194,60 @@ public sealed class OperationsPlatformTests : IDisposable
     }
 
     [Fact]
+    public void OpenReviewExpiresTheOwnersLeaseAndReturnsTheClaimableRevision()
+    {
+        var config = Config(shared: true);
+        var store = new Store(config);
+        var packet = Packet(store);
+        var operations = new OperationsPlatformStore(store, config);
+        var alice = Reviewer(packet);
+        var past = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var task = Assert.Single(operations.Tasks(alice, past));
+        var claimed = operations.Change(task.Id, new(task.Revision, 30), alice, "claim", past);
+
+        var opened = operations.OpenReview(packet.Id, packet.Revision, alice);
+        Assert.Equal(claimed.Id, opened.Id);
+        Assert.Equal("available", opened.State);
+        Assert.Null(opened.ClaimedBy);
+        Assert.Null(opened.LeaseUntil);
+        Assert.Equal(claimed.Revision + 1, opened.Revision);
+        Assert.Equal("lease expired", opened.History[^1].Action);
+
+        var bob = Reviewer(packet, "bob");
+        var reclaimed = operations.Change(opened.Id, new(opened.Revision), bob, "claim");
+        Assert.Equal(bob.Name, reclaimed.ClaimedBy);
+    }
+
+    [Fact]
+    public void OpenReviewPreservesAnActiveForeignClaimAndRejectsAStalePacketRevision()
+    {
+        var config = Config(shared: true);
+        var store = new Store(config);
+        var packet = Packet(store, "approved");
+        var operations = new OperationsPlatformStore(store, config);
+        var alice = Reviewer(packet);
+        var bob = Reviewer(packet, "bob");
+        var task = operations.OpenReview(packet.Id, packet.Revision, alice);
+        var claimed = operations.Change(task.Id, new(task.Revision), alice, "claim");
+
+        var opened = operations.OpenReview(packet.Id, packet.Revision, bob);
+        Assert.Equal(claimed.Id, opened.Id);
+        Assert.Equal("claimed", opened.State);
+        Assert.Equal(alice.Name, opened.ClaimedBy);
+        Assert.Equal(claimed.LeaseUntil, opened.LeaseUntil);
+        Assert.Equal(claimed.Revision, opened.Revision);
+        Assert.Throws<OperationsConflict>(() =>
+            operations.Change(opened.Id, new(opened.Revision), bob, "claim")
+        );
+
+        packet.Revision++;
+        store.Save(packet);
+        Assert.Throws<OperationsConflict>(() =>
+            operations.OpenReview(packet.Id, claimed.PacketRevision, bob)
+        );
+    }
+
+    [Fact]
     public void StaleRevisionForeignWorkflowAndForeignOwnerCannotMutateTask()
     {
         var config = Config();

@@ -31,8 +31,42 @@ For an older live workflow with no explicit classifier, paprika checks its saved
 
 ## Connect a self-hosted classifier
 
-Set `paprika__CustomClassifier__Endpoint` to the full URL of an endpoint implementing the [classifier contract](custom-classifier.md), and set the model and key above. Use HTTPS, or HTTP only with a loopback endpoint for local development. Keep the key in the running server's secret store. Paprika pins a fingerprint of the endpoint and model; changing either requires publishing a new workflow version. Key rotation alone does not require a new version.
+Set `paprika__CustomClassifier__Endpoint` to the full URL of your adapter, and set the model and key above. Use HTTPS, or HTTP only on loopback for local development. The server pins the endpoint and model when the draft is saved. If either changes, save and publish a new or repaired draft and select that version. Old runs cannot send text to the new endpoint. Key rotation alone does not require republication.
 
 Only select this provider for workflows authorized to send extracted text to that endpoint. It replaces the classification step, not OCR or OpenAI-backed AI fields.
 
 Provider references: [Azure Document Intelligence](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/), [Jev API](https://docs.typesafe.ai/api/system-one.md), [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions).
+
+### Version 1 HTTP contract
+
+The adapter receives one `POST` per page with `Content-Type: application/json` and `Authorization: Bearer …`. Treat `state` as untrusted source text. `previousPage` is empty for the first page of each source. No images or file bytes are sent.
+
+```json
+{
+  "schemaVersion": 1,
+  "model": "receiving-classifier-v1",
+  "instructions": "Classify the current page by visible evidence.",
+  "types": [
+    { "id": "invoice", "description": "Invoice for goods or services" },
+    { "id": "unknown", "description": "Insufficient evidence" }
+  ],
+  "state": {
+    "currentPage": "INVOICE 42\nPage 2 of 2",
+    "previousPage": "INVOICE 42\nPage 1 of 2"
+  }
+}
+```
+
+Return a successful JSON response of at most 64 KiB. Use the requested model and a type ID from `types`. Predict the type and document start independently:
+
+```json
+{
+  "schemaVersion": 1,
+  "model": "receiving-classifier-v1",
+  "documentType": "invoice",
+  "confidence": 0.92,
+  "startProbability": 0.08
+}
+```
+
+Both scores must be finite and in `[0, 1]`. Invalid scores, model names or labels fail the run; transient HTTP 429 and server errors use the durable retries. Paprika starts a new document at every source boundary and applies the workflow's [split policy](workflows.md#splitting-policies) and normal review rules.

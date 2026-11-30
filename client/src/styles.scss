@@ -1244,7 +1244,7 @@ button:disabled { opacity: .65; }
   .workspace { margin: 0 6px 6px; }
 }
 
-.shipment-check { display: grid; gap: 6px; }
+.shipment-check { display: grid; gap: 6px; overflow-wrap: anywhere; }
 .shipment-check p, p.warning[role="alert"] { margin: 0; padding: 6px 8px; border-radius: 4px; }
 .shipment-check .warning, p.warning[role="alert"] { background: var(--app-warning-bg); color: var(--app-warning); }
 .shipment-check .success { background: var(--app-success-bg); color: var(--app-success); }

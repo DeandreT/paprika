@@ -42,10 +42,29 @@ bun install --frozen-lockfile
 bun --bun run playwright install chromium
 ```
 
-With both servers running, run `bun --bun run test` from `tests/`, or `./scripts/verify.ps1 -Browser` from the repository root. These tests create packets in the running API. For isolation, set `paprika__DataDirectory` to a fresh local directory **before** starting the API. See [data-directory selection](renaming.md#existing-data) for defaults.
+With both servers running, run `bun --bun run test` from `tests/`, or `./scripts/verify.ps1 -Browser` from the repository root. These tests create packets in the running API. For isolation, set `paprika__DataDirectory` to a fresh local directory **before** starting the API. See [data-directory selection](recovery.md#existing-data) for defaults.
 
 ## Check a release
 
 - **Package acceptance:** [Publish the Windows package](packaging.md), install the test dependencies and Chromium as above, then free port 5080 and run `./scripts/acceptance.ps1` from the root. It starts and stops the package in Simulation using disposable data. Pass `-PackageDirectory` for a non-default build.
 - **Upgrade and recovery:** `./scripts/recovery-check.ps1 -SeedPackageDirectory <previous-package>` checks an upgrade from a previous package; `./scripts/durability-check.ps1` tests forced-stop recovery. See [backup and recovery](recovery.md) for prerequisites and what each check verifies.
-- **Classification regression:** `./scripts/benchmark.ps1` runs the [10-case synthetic benchmark](benchmark.md). Synthetic and mocked-provider results don't establish live accuracy; use the [evaluation procedure](evaluation.md) for held-out real paperwork. For past release results, see [platform verification](platform-verification.md).
+- **Classification regression:** run the [synthetic classification benchmark](evaluation.md#synthetic-regression-suite). Use [independent held-out labels](evaluation.md#ground-truth) to measure real accuracy.
+
+## Prepare a source release
+
+From the repository root, export the reviewed commit using Python 3 and Git with `archive --mtime` support:
+
+```sh
+python3 scripts/source-snapshot.py HEAD paprika-source.tar.gz
+```
+
+The archive contains the committed tree under `paprika/`, including locks, build scripts and tests. The exporter excludes Git history and untracked files, refuses to overwrite a file, and prints the commit, tree ID and archive SHA-256. In a new directory containing the archive, verify the exported source:
+
+```sh
+tar -xzf paprika-source.tar.gz
+cd paprika
+docker build --platform linux/amd64 -t paprika:source-check .
+bash scripts/check-container.sh paprika:source-check
+```
+
+Record the release tag, archive checksum and tested image digest together. Distribute corresponding source with each binary release, including the notices and any corresponding source required for bundled dependencies; the application archive alone does not cover third-party binaries.

@@ -1,15 +1,6 @@
 # Business references and connected intake/delivery
 
-This module implements actual local-dataset lookups, configured HTTP lookups, explicit folder import, atomic folder export, and actual HTTP ZIP delivery. The original delivery simulator remains separate. These generic adapters are **not a downstream system contract** and have not been validated against a business service.
-
-## Integration
-
-- Register `AddReferencePlatform()` and `AddConnectorPlatform()`; map `MapReferencePlatform()` and `MapConnectorPlatform()`.
-- Call `ReferenceService.ProcessAsync(packet, cancellationToken)` after document assembly and identifier extraction, before the processing packet is saved.
-- Call static `ReferenceService.OnReview(connection, transaction, before, after, actor)` inside the review transaction after revision changes and before committing. It carries verification only when workflow hash, document ID/type, ordered pages and business reference are identical. Changed documents require a fresh lookup/verification.
-- `ReferencePolicies.Validate(policy)` validates shape. `Validate(connection, transaction, policy)` additionally checks the exact immutable local dataset version/hash. `Freeze(connection, transaction, policy)` returns a detached policy or throws `WorkflowException`. These helpers use the supplied transaction; `Initialize(connection, transaction?)` is available for startup.
-- Reference and connector retention participants declare their tables. Actual delivery jobs/external copies and connector intake idempotency keys block privacy purge pending reconciliation.
-- `ReferencePanelComponent` is standalone (`app-reference-panel`); accepts `packetId` and `revision`, emits `refreshed`. An empty packet ID still supports global datasets/connectors.
+Use a pinned dataset or HTTP service to check references. Folder connectors import files or write approved ZIPs; HTTP delivery sends a ZIP to a configured receiver. These operations are separate from the delivery simulator.
 
 ## Immutable local reference data
 
@@ -42,6 +33,10 @@ By default, a person selects the exact returned record to verify. Explicit `auto
 Manually reviewed synthetic evidence can support local review exports with explicit `platform.json` provenance. Actual connector delivery rejects current synthetic reference evidence, including manually verified examples. Actual connector ZIPs additionally carry `reference-provenance.json`; transport receipts retain an explicit synthetic-evidence flag (false for authorized operational delivery). Queueing, retry and recovery all recheck current reference verification and the pinned HTTP profile before sending.
 
 `POST /api/references/packets/{packetId}/lookup` takes `{ packetId, revision, documentId? }`. `POST .../verify` takes `{ packetId, revision, documentId, resultHash, recordId }`. The route is authoritative. Human mutations require workflow review permission and, in shared mode, the current review claim checked again inside the mutation transaction. `GET /api/references/packets/{packetId}` returns retained revision results. Global dataset management is administrative.
+
+**Guided review:** Enter or correct the document reference, check it, then verify the intended record by its ID. A candidate or suggested identifier is not a verification. If the selected record is wrong, clear the verification and save the draft, then check the correct ID. In shared mode Guided claims the revision being saved and obtains a new claim before checking the saved revision. If another reviewer takes that claim, Guided shows the conflict and offers a refresh.
+
+Requiring a shipment ID for approval means every classified (non-unknown) document needs a nonblank value. Only workflows with `requireVerified` also need valid verification for every document before export or delivery. Guided reads `GET /api/references/packets/{packetId}/review?revision=N` to show the current checks and release decision. The history endpoint can still contain earlier matches that no longer authorize release.
 
 ## Server configuration
 
@@ -80,6 +75,9 @@ Transient delivery failures retry with bounded backoff, up to five attempts. App
 
 Business acknowledgement is independent: `POST /api/connectors/deliveries/{id}/receipt` takes `{ businessStatus: "accepted" | "rejected", receiptId }`. An operator records an independently obtained business receipt only after transport ACK. The recorded receipt is immutable and attributed to the server-resolved actor. This is not an automatic receiver callback or proof that a downstream business system accepted the ZIP contents.
 
-## Verification
+## Integration
 
-`ReferencePlatformTests` and `ConnectorPlatformTests` exercise immutable versions/hash pins, stale verification, revision carry/invalidation, extracted candidates, synthetic auto-verification exclusion, missing/ambiguous matches, actual configured loopback lookup with redirect/size rejection, folder content deduplication, atomic real ZIP output, separate receipts, stale approval prevention and crash-like ambiguous HTTP cancellation/recovery with stable key/bytes. All files/services used by these tests are disposable synthetic local fixtures; no real customer folder or service is accessed.
+- Register `AddReferencePlatform()` and `AddConnectorPlatform()`; map `MapReferencePlatform()` and `MapConnectorPlatform()`. `ReferencePanelComponent` accepts `packetId` and `revision` and emits `refreshed`; without a packet it manages global datasets/connectors.
+- Run `ReferenceService.ProcessAsync` after assembly and identifier extraction, before saving. Inside the review transaction, `ReferenceService.OnReview` carries verification only for the same workflow hash, document ID/type, ordered pages and business reference.
+- `ReferencePolicies.Validate(policy)` checks shape; its transactional overload checks the dataset version/hash. `Freeze` returns a detached policy or throws `WorkflowException`. Use the supplied transaction; `Initialize(connection, transaction?)` supports startup.
+- Register retention participants for owned tables. Delivery jobs, external copies and intake idempotency keys block privacy purge pending reconciliation.

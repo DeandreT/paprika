@@ -1,6 +1,65 @@
 # Workflow implementation contract
 
-Shared implementation contract for the approved multiple-workflow release. JSON uses camelCase. Draft definitions are validated on save and publication. Version references are exact.
+Follow one packet through the server, then use the catalog and intake contracts below to implement a client. JSON uses camelCase; catalog references use exact versions.
+
+## Packet processing path
+
+The three panels follow the same packet ID. Intake queues the work; clients can poll while the worker runs. After review, downloading a ZIP, downloading one PDF, and queuing connector delivery are independent requests.
+
+**1. Intake and asynchronous processing**
+
+```mermaid
+flowchart TD
+    upload["POST /api/packets"] -->|ordered multipart files| accept["Store.Accept: check key and freeze workflow"]
+    folder["POST /api/connectors/{id}/import"] -->|optional configured folder: one packet per file| accept
+    accept -->|publish original bytes| originals[("Filesystem or Azure Blob")]
+    accept -->|after originals are stored| queued[("jobs.sqlite: packet and ProcessPacket message")]
+    queued -.->|read status and revision at any time| poll["GET /api/packets/{id}"]
+    queued --> worker["Wolverine: ProcessPacketHandler calls PacketProcessor"]
+    worker -->|Simulation| sim["Embedded PDF text and local rules"]
+    worker -->|Live| live["Providers.Ocr then Providers.ClassifyPage"]
+    sim --> assemble["WorkflowAssembly.Assemble: group pages"]
+    live --> assemble
+    assemble --> enrich["Find identifiers; run configured extraction and lookup"]
+    enrich --> complete["Store.CompleteProcessing"]
+    complete --> prediction[("artifacts: immutable prediction")]
+    complete --> current[("packets: current packet JSON")]
+```
+
+**2. Review and reference checks** — use the current saved revision. A lookup can run before a review save or after it; if the document or reference changed, check it again on the new revision.
+
+```mermaid
+flowchart TD
+    current[("packets: current saved revision")] -->|save draft or approve| put["PUT /api/packets/{id}/review"]
+    put --> review["Store.Review: validate revision, claim and page assignments"]
+    review -->|snapshot prior state| history[("revisions: immutable history")]
+    review -->|save next revision and approval status| current
+    current -->|optional document lookup| lookup["POST /api/references/packets/{packetId}/lookup"]
+    lookup -->|select a returned record if needed| verify["POST /api/references/packets/{packetId}/verify"]
+    verify --> evidence[("Reference evidence for this revision and document")]
+    lookup -->|store lookup result| evidence
+    current -.->|read release verdict| verdict["GET /api/references/packets/{packetId}/review?revision=N"]
+    evidence -.->|current results if any| verdict
+```
+
+**3. Request approved output** — each route checks the current approval and configured release gates. The delivery POST also checks the requested revision and connector eligibility; downloading does not queue a delivery.
+
+```mermaid
+flowchart TD
+    pdf["GET /api/packets/{id}/documents/{documentId}/download"] -->|direct PDF request| gate["Current approval and PlatformReleaseGate"]
+    zip["GET /api/packets/{id}/export"] -->|direct ZIP request| gate
+    post["POST /api/connectors/{id}/packets/{packetId}/deliveries"] -->|separate authorized delivery request| gate
+    gate -->|PDF request| doc["Pdfs.ApprovedDocument: return application/pdf"]
+    gate -->|ZIP or delivery request| bundle["Pdfs.ApprovedExport: ordered PDFs and manifest"]
+    bundle -->|ZIP request| download["Return application/zip"]
+    bundle -->|delivery request| job[("connector_jobs: frozen ZIP and retry key")]
+    job --> send["ConnectorWorker: write to folder or POST over HTTP"]
+```
+
+- **Intake and storage.** The [upload route](../server/Program.cs) validates files in multipart order and records each source's ID, name, page count and SHA-256. [`Store.Accept`](../server/Store.cs) returns the original packet for a matching `Idempotency-Key`; a different ordered file fingerprint or conflicting workflow selection returns `409`. It publishes original bytes before committing the frozen packet, optional key and [durable Wolverine message](wolverine.md#responsibilities) together in SQLite. The message carries IDs, not files. See the [storage contract](storage.md#operating-contract).
+- **Worker and algorithms.** `ProcessPacketHandler.Handle` calls `PacketProcessor.Process`, which reloads the packet. [`ProcessPending`](../server/PacketProcessor.cs) checkpoints progress. Simulation uses embedded text and keyword/continuation rules; pages without usable text remain unknown. Live uses Azure Document Intelligence or the OpenAI reader, then the workflow's pinned classifier predicts type and document start from the current and previous same-source page text. The start prediction is an input to the [split policy](workflows.md#splitting-policies). [`PlatformPipeline`](../server/PlatformPipeline.cs) applies trained or visual overrides before assembly only when configured. After assembly, `Identifiers.Extract` finds candidates. Configured fields use labels/regex or, for Live AI fields, a model answer grounded in an exact source quote. See [provider selection](providers.md#choose-providers) and [field extraction](extraction-platform.md#field-and-table-extraction).
+- **Review and release.** `Store.CompleteProcessing` saves the initial packet in an immutable `artifacts` row named `predicted-*`, separately from the current `packets` row. `PUT /api/packets/{id}/review` calls `Store.Review`, which validates that every page belongs to exactly one document, saves the prior revision, and advances the current packet. Editing an approved packet clears approval. [Shared review](operations-platform.md#access-rules) requires an unexpired claim for the current revision. If shipment IDs are required, approval needs a nonblank reference on each classified document. An entered ID or extracted candidate is not a verified match: when `requireVerified` is set, [reference verification](connectors-platform.md#immutable-local-reference-data) must cover every document at release. Human review is the default; only a separately configured [quality policy](quality-platform.md#policy) can approve automatically.
+- **Output bytes.** [`Pdfs.ApprovedExport`](../server/Pdfs.cs) renders each PDF in reviewed page order. `manifest.json` maps every output page to its original source ID and page number and lists the source hashes. The ZIP also contains [`fields.json`](approved-fields.md) when extraction is configured. Individual PDF downloads use the same approved PDF bytes. A [connector delivery](connectors-platform.md#actual-delivery-and-receipts) queues the ZIP with any connector-specific reference provenance; retries reuse the queued bytes and key. An HTTP success acknowledges transport. Business acceptance is recorded separately.
 
 ## Catalog
 

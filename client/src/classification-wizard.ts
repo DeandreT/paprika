@@ -42,7 +42,12 @@ export class ClassificationWizardComponent {
   }
   finishReview() {
     const w = this.workspace();
-    if (w.editable() && w.documents().length) w.classificationStage.set("approve");
+    if (w.busy() || !w.documents().length) return;
+    const packet = w.packet();
+    if (packet?.status === "approved" && !w.dirty()) {
+      if (w.referencePolicy()) void w.references.refreshResults(packet);
+      w.classificationStage.set("export");
+    } else if (w.editable()) w.classificationStage.set("approve");
   }
   async approve() {
     const w = this.workspace();

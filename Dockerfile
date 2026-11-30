@@ -10,7 +10,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:bef136a371963aaa46ec97882845
 WORKDIR /src/server
 COPY server/paprika.Api.csproj ./
 RUN dotnet restore -r linux-x64
-COPY server/*.cs ./
+COPY server/ ./
 RUN dotnet publish --no-restore -c Release -r linux-x64 --self-contained false -p:UseAppHost=false -o /out \
     && test -s /out/pdfium.so && test -s /out/libSkiaSharp.so
 COPY COPYING THIRD_PARTY_NOTICES.md /src/

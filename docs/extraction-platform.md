@@ -1,10 +1,10 @@
 # Extraction, visual recognition, preprocessing and enhanced outputs
 
-All operations use local data and `jobs.sqlite`; no external service is invoked by these modules, except AI fields (below), which call OpenAI. Provider OCR geometry is consumed only if already present on a source. The original files are never modified.
+Extraction and image operations preserve originals. They use local data and `jobs.sqlite`; only Live AI fields call OpenAI. Image outputs use OCR geometry only if it is already available.
 
 ## Field and table extraction
 
-The Extraction and images panel supports definition creation without a selected packet, structured field/table editors, packet extraction, evidence inspection, visual-template creation/comparison, image transformation and output generation. It shares the field editor with Guided and Advanced packet review and can also display ad-hoc runs. The workflow capability editor attaches a definition to a workflow.
+In **Extraction and images**, define fields and tables without selecting a packet, then attach the definition in the workflow capability editor. Inspect ad-hoc runs in the panel; Guided and Advanced review share its field editor.
 
 Definitions have immutable `(id, version)` identities and SHA-256 content hashes. A field selects either a literal label followed by `:`/`=` or a bounded regular expression, with optional named `value` capture. Patterns are limited to 1,000 characters, run with a 100 ms timeout, and pages/candidate counts are bounded. Supported normalization: trimmed text; invariant decimal; `yyyy-MM-dd` or `MM/dd/yyyy` date; yes/no/true/false boolean. Results distinguish `extracted`, `missing`, `ambiguous`, `invalid` and `corrected`. Multiple distinct normalized values remain ambiguous; extraction never silently chooses the first candidate.
 
@@ -53,7 +53,7 @@ These records are review feedback, not approved labels for an extractor. They st
 
 ## Visual templates and preprocessing
 
-SkiaSharp 3.119.1 and its Windows native assets are MIT-licensed. Docnet.Core 2.6.0 is MIT-licensed and supplies PDFium native binaries with their accompanying license. Windows x64 native loading and actual PDF rendering are covered by executable tests. Runtime native dependencies must accompany published deployments; a missing native library is a deployment failure, never a silent text-rule fallback.
+Ship the SkiaSharp and Docnet.Core/PDFium native dependencies with their licenses. A missing native library is a deployment error; the renderer does not substitute a text heuristic.
 
 PDFs are rasterized through PDFium using a fitted 1600×2200 viewport, with a 4-million-pixel page cap, 250-page cap and 64 MiB file cap. PNG/JPEG images decode through SkiaSharp with a 40-megapixel cap. Visual recognition computes 32×32 grayscale-intensity layout features from actual decoded/rendered pixels and compares cosine similarity with labeled immutable templates. It does not use OCR keywords. Features include whitespace/layout and are deliberately simple, not a claim of trained deep visual understanding or measured production accuracy. Blank images return unknown. Scores below a configured threshold, or insufficient margins between competing labels, return `unknown`. Similarities are not calibrated probabilities. All-template diagnostic runs preserve packet predictions; a frozen workflow can explicitly enable prediction override.
 
@@ -99,6 +99,4 @@ Host mapping: `MapExtractionEndpoints`, `MapRecognitionEndpoints`, `MapPreproces
 
 `FieldCorrectionApiTests` exercises packet-scoped history and correction writes, including rejected evidence and stale revisions. Run `bun test tests/field-review.test.ts` from the repository root for source coordinates and typed value handling. With a local simulation server and client running, `bun --bun run test field-correction-review.spec.ts -g "corrects fields"` from `tests/` exercises all three choices through Guided review, reopens the saved packet, approves it and reads the downloaded ZIP.
 
-For matched screenshots, set `PAPRIKA_FIELD_REVIEW_PROOF_DIR` to an output directory. Point `PAPRIKA_TEST_URL` at the previous UI with an isolated simulation database and run the same spec with `-g "baseline screenshot"`. Open the new UI on the same database, set `PAPRIKA_FIELD_REVIEW_PACKET_ID` to the ID printed by the baseline test, and run `-g "corrects fields"`. The spec captures the same packet, page, viewport and revision before it makes any corrections.
-
-Other tests cover synthetic labeled forms; normalized/missing/ambiguous fields; genuinely parsed quoted table cells and evidence spans; immutable human corrections and review carry/invalidation; exact definition freeze; visual differentiation/ties/blanks using real synthetic images; real rotation/grayscale/contrast; automatic configured PDF preprocessing without a recognition policy; native PDF rendering; PdfPig-extracted sanitized PDF text; raster-redacted PDF absence of source text and black rendered pixels; positioned invisible OCR text; and output idempotency conflicts. No production calls are used.
+For matched screenshots, set `PAPRIKA_FIELD_REVIEW_PROOF_DIR` and point `PAPRIKA_TEST_URL` at the baseline UI with an isolated Simulation database. Run the spec with `-g "baseline screenshot"`. Open the comparison UI on that same database, set `PAPRIKA_FIELD_REVIEW_PACKET_ID` to the printed ID and run `-g "corrects fields"`. Both images use the same packet, page, viewport and revision.

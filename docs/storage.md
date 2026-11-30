@@ -22,8 +22,4 @@ SQLite and object storage are separate durability domains. If interrupted betwee
 
 ## Backup and restore
 
-**Filesystem:** stop all writers and use the [offline backup and restore scripts](recovery.md). The data tree includes original files, all immutable exports and their SQLite receipts.
-
-**Azure Blob:** stop the application, retention tools and every other writer. Make a protected backup of **all** objects in the dedicated private container, preserving exact keys and bytes. Record object names, lengths and SHA-256 hashes in a private manifest, plus recovery point, account/service and container identity. With writers still stopped, run `scripts/backup.ps1 -DataDirectory <root> -OutputDirectory <new-location> -CoordinatedBlobBackup`. Keep both parts together; a cache, version history by itself, an empty container, or just a copy of `jobs.sqlite` is not a recovery point. The switch acknowledges the external backup; the script never contacts Azure.
-
-To recover, stop all writers, restore the matching objects to the recorded service URI and private container, and verify their names, lengths and hashes against the protected manifest. Restore the local tree into a new directory using `scripts/restore.ps1 -BackupDirectory <backup> -DataDirectory <new-root> -CoordinatedBlobRestore`. Configure that root, the same provider/location, and valid credentials. Do not run the old and recovered installations concurrently. Verify an original download and approved ZIP/PDF hashes against the recovery point before reopening access. Retain the restored local tree even on Blob installations: it can include pre-upgrade originals, local delivery artifacts and platform outputs.
+Use the [filesystem backup and restore procedure](recovery.md) for locally stored artifacts. With Azure Blob, use the [coordinated container and local-tree procedure](recovery.md#azure-blob-backup-and-restore); restoring the local backup alone cannot recover the authoritative bytes.

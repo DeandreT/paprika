@@ -17,4 +17,7 @@ client/**
 !server/
 server/**
 !server/*.cs
+!server/CaseFlows/
+server/CaseFlows/**
+!server/CaseFlows/*.cs
 !server/paprika.Api.csproj
