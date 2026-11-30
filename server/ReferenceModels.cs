@@ -196,6 +196,16 @@ public sealed record ReferenceLookupRequest(
     string? DocumentId = null
 );
 
+public sealed record ReferenceReview(
+    string PacketId,
+    int Revision,
+    bool CanRelease,
+    bool AllVerified,
+    string? ReleaseBlocker,
+    string[] PreviouslyVerifiedDocumentIds,
+    ReferenceResult[] Results
+);
+
 public sealed record ReferenceVerifyRequest(
     string PacketId,
     int Revision,
@@ -219,5 +229,9 @@ public sealed record ReferenceResult(
     string WorkflowHash = "",
     string? VerifiedBy = null,
     string[]? CandidateReferences = null,
-    string DocumentHash = ""
+    string DocumentHash = "",
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+    )]
+        bool ReviewedReference = false
 );

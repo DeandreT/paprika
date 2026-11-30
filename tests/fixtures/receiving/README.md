@@ -1,6 +1,6 @@
 # Synthetic receiving packet
 
-This fixture is one two-page bill of lading with six labeled fields. All shipment details are invented. Generate the uploadable PDF in an existing output directory using Python 3 (standard library only):
+This fixture is one two-page bill of lading with six labeled fields. All shipment details are invented. From the repository root, generate the uploadable PDF using Python 3 (standard library only). If supplying an output directory, use an existing one:
 
 ```sh
 python tests/fixtures/receiving/generate_pdf.py synthetic-receiving.pdf
@@ -10,17 +10,12 @@ Keep the filename `synthetic-receiving.pdf` for validation. The script prints th
 
 ## Review and compare
 
-1. Upload the PDF in simulation with the [receiving field definition](../../../docs/examples/receiving-fields.json) pinned to the receiving workflow. The test groups both pages as one `bol` and uses no required reference-identifier kinds.
-2. Before editing, save the revision-1 packet response as `prediction.json`. From `GET /api/extraction/{packetId}`, save the raw object from `runs` identified by `currentConfiguredRunId` as `run.json`. Copy [`source-labels.json`](source-labels.json) to `truth.json` and replace only `<packetId>` and `<sourceId>` with the packet ID and the two pages' common source ID. The labels describe what was printed, including the carrier typo and the delivery address.
-3. Correct `carrier` from `Example Receivng Freight` to `Example Receiving Freight` using **Text read incorrectly**. Use **Omit from delivery** to clear the optional `delivery_address`. Both corrections retain the original extracted evidence span. Keep the PO as text, including its leading zeroes.
-4. Approve and download the export ZIP. Save the full `GET /api/extraction/{packetId}` response as `history.json`. From the repository root, run both checks with paths to the saved files:
+Follow [Verify the synthetic handoff](../../../docs/approved-fields.md#verify-the-synthetic-handoff) for the workflow, pre-review captures, two reviewer edits and expected results. Use the [receiving definition](../../../docs/examples/receiving-fields.json) and [`source-labels.json`](source-labels.json) for the printed truth. To check the approved ZIP, run the first command; to score the original prediction and count the saved edits, also run the second. Substitute paths to the files saved during the walkthrough:
 
-   ```sh
-   python scripts/check-receiving-export.py path/to/approved.zip
-   python scripts/evaluate.py path/to/prediction.json path/to/truth.json --extraction-run path/to/run.json --review-history path/to/history.json
-   ```
-
-The export checker compares the field and manifest JSON entries only. `ReceivingFieldsDeliveryTests` separately checks all ZIP entries, the two pages of the reconstructed PDF, and the bytes sent to the receiver. The initial run should match all six printed labels, and `reviewWork` should count two saved edits on one document. Correcting spelling and omitting a printed address are delivery decisions; neither changes what was on the source pages. `expected.json` is for the approved download only.
+```sh
+python scripts/check-receiving-export.py path/to/approved.zip
+python scripts/evaluate.py path/to/prediction.json path/to/truth.json --extraction-run path/to/run.json --review-history path/to/history.json
+```
 
 ## Fixture contract
 

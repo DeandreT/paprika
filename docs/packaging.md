@@ -32,6 +32,6 @@ The default Simulation workflow reads embedded text locally without credentials.
 
 Packet data is stored separately from the release, normally in `%LOCALAPPDATA%/paprika`. An existing legacy database may be reused. Set `paprika__DataDirectory` to choose a different local directory before starting. Don't run two instances against the same directory.
 
-Stop the app and back up the entire data directory **before** upgrading. To roll back, restore the pre-upgrade backup into a fresh directory for the earlier binary. The source repository's `docs/recovery.md` includes backup, verification and restore commands; `docs/renaming.md` explains legacy directory selection.
+Stop all writers and [back up the installation](recovery.md) **before** upgrading. For a legacy service, [migrate its settings and confirm which data directory it will open](recovery.md#upgrade-from-paperworkclassifier). Rollback requires the earlier binary and a pre-upgrade backup restored to a fresh directory.
 
 Included with the release: [configure workflows](workflows.md), [set up shared review](operations-platform.md), [connect intake and delivery](connectors-platform.md), and [inspect durable queues](wolverine.md).

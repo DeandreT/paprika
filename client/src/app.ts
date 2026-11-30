@@ -1,4 +1,4 @@
-import { Component, DestroyRef, ElementRef, computed, effect, inject, signal, untracked, viewChild } from "@angular/core";
+import { Component, DestroyRef, ElementRef, computed, inject, signal, viewChild } from "@angular/core";
 import {
   HttpClient,
   HttpErrorResponse,
@@ -19,16 +19,15 @@ import { OperationsComponent } from "./operations";
 import { WorkflowStore, classifierInfo, refKey, splitPolicy } from "./workflow-store";
 import { WorkflowManagerComponent } from "./workflow-manager";
 import { QualityPanelComponent } from "./quality-panel";
-import { ReferencePanelComponent } from "./reference-panel";
+import { ReferencePanelComponent, type ReferenceResult } from "./reference-panel";
+import { ClaimUnavailable, GuidedReferences } from "./guided-references";
 import { OperationsPanelComponent } from "./operations-panel";
 import { ExtractionPanelComponent } from "./extraction-panel";
 import { PacketFieldsComponent } from "./packet-fields";
-import { CasePanelComponent } from "./case-panel";
-import { FlowPanelComponent } from "./flow-panel";
+import { CasePanelComponent } from "./case-flows/case-panel";
+import { FlowPanelComponent } from "./case-flows/flow-panel";
 import { ThemeService } from "./theme";
 import { ClassificationWizardComponent } from "./classification-wizard";
-
-export interface ShipmentCheck { documentId: string; revision: number; reference: string; status: string; matches: { recordId: string; label: string }[]; candidateReferences: string[] | null; }
 
 @Component({
   selector: "app-root",
@@ -79,6 +78,8 @@ export class AppComponent {
     this.classificationAdvanced.set(value);
     if (!value) {
       this.platformOpen.set(false);
+      const current = this.packet();
+      if (current) this.references.load(current);
       if (!this.packet()) this.classificationStage.set("upload");
       else if (this.packet()?.status === "approved" && !this.dirty()) this.classificationStage.set("export");
       else if (this.classificationStage() === "upload" || this.classificationStage() === "export") this.classificationStage.set("review");
@@ -89,6 +90,7 @@ export class AppComponent {
     ++this.selectionToken;
     clearTimeout(this.timer);
     this.packet.set(null); this.documents.set([]); this.selectedId.set("");
+    this.references.load(null);
     this.dirty.set(false); this.stale.set(false); this.error.set(""); this.notice.set("");
     this.historyOpen.set(false); this.history.set([]);
     this.classificationStage.set("upload");
@@ -128,13 +130,30 @@ export class AppComponent {
   shipmentRequired = computed(() => !!this.packet()?.workflow?.requiredIdentifierKinds.includes("shipment"));
   referenceLabel = computed(() => this.shipmentRequired() ? "Shipment ID" : "Business reference");
   referenceHint = computed(() => this.shipmentRequired() ? "Required – shipment number" : "Optional reference");
-  referenceResults = signal<ShipmentCheck[]>([]);
-  checkingShipment = signal(false);
-  private referenceKey = computed(() => { const p = this.packet(); return p?.workflow?.capabilities?.reference ? p.id + "@" + p.revision : ""; });
+  references = inject(GuidedReferences);
+  referencePolicy = computed(() => this.packet()?.workflow?.capabilities?.reference);
+  guidedReferenceReview = computed(() => !this.classificationAdvanced() && (this.shipmentRequired() || !!this.referencePolicy()));
+  referenceAction = signal("");
+  referenceRequiredForRelease = computed(() => this.referencePolicy()?.["requireVerified"] === true);
   selectedReference = computed(() => {
     const p = this.packet(), d = this.selectedDoc();
-    return this.referenceResults().find(r => r.revision === p?.revision && r.documentId === d?.id && r.reference === (d?.businessReference ?? "").trim());
+    return p && d && !this.stale() ? this.references.result(p, d) : undefined;
   });
+  previouslyVerified = computed(() => {
+    const doc = this.selectedDoc();
+    return doc && this.references.verdict()?.previouslyVerifiedDocumentIds.includes(doc.id);
+  });
+  duplicateRecordIds = computed(() => {
+    const seen = new Set<string>(), duplicates = new Set<string>();
+    for (const { recordId } of this.selectedReference()?.matches ?? []) {
+      if (seen.has(recordId)) duplicates.add(recordId);
+      seen.add(recordId);
+    }
+    return duplicates;
+  });
+  referencesNeedReview = computed(() => this.referenceRequiredForRelease() && (!this.references.verdict()?.allVerified
+    || this.documents().some(d => this.references.result(this.packet()!, d)?.status !== "verified")));
+  releaseBlocked = computed(() => !!this.referencePolicy() && (!this.references.verdict()?.canRelease || this.stale()));
   missingShipments = computed(() => this.shipmentRequired() ? this.documents().filter(d => d.type !== "unknown" && !d.businessReference.trim()) : []);
   reviewTypes = computed(() => {
     const types = this.packet()?.workflow?.types;
@@ -156,7 +175,7 @@ export class AppComponent {
   packetBusy = signal(false);
   fieldEditing = signal(false);
   busy = computed(() => this.packetBusy() || this.fieldEditing());
-  fieldReviewBlocked = computed(() => this.packetBusy() || this.dirty() || this.stale() || this.checkingShipment());
+  fieldReviewBlocked = computed(() => this.packetBusy() || this.dirty() || this.stale() || !!(this.guidedReferenceReview() && this.references.accessMessage()));
   error = signal("");
   notice = signal("");
   stale = signal(false);
@@ -179,6 +198,15 @@ export class AppComponent {
     return (this.packet()?.identifierCandidates ?? []).filter((candidate) =>
       candidate.pageIds.some((id) => pages.includes(id)),
     );
+  });
+  guidedCandidates = computed(() => {
+    const kinds = this.referencePolicy()?.["identifierKinds"];
+    return this.identifierCandidates().filter(candidate => candidate.value.trim() && candidate.value.length <= 500
+      && (!this.shipmentRequired() || candidate.kind === "shipment") && (!Array.isArray(kinds) || kinds.includes(candidate.kind)));
+  });
+  suggestedReferenceIds = computed(() => {
+    const eligible = new Set(this.guidedCandidates().map(candidate => candidate.value));
+    return this.selectedReference()?.candidateReferences?.filter(id => eligible.has(id)) ?? [];
   });
   derivedBusinessGroups = computed(() => {
     const groups = new Map<string, Document[]>();
@@ -234,11 +262,10 @@ export class AppComponent {
       !!this.packet() &&
       ["review", "approved"].includes(this.packet()!.status) &&
       !this.busy() &&
-      !this.stale(),
+      !this.stale() && !(this.guidedReferenceReview() && this.references.accessMessage()),
   );
   constructor() {
     void this.initialize();
-    effect(() => { const key = this.referenceKey(); untracked(() => void this.loadReferences(key)); });
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (this.dirty() || this.fieldEditing() || this.catalogDirty()) {
         e.preventDefault();
@@ -305,6 +332,7 @@ export class AppComponent {
       this.history.set([]);
     }
     this.packet.set(p);
+    this.references.load(p);
     if (p.status === "approved") this.classificationStage.set("export");
     else if (this.classificationStage() === "export") this.classificationStage.set("review");
     this.documents.set(structuredClone(p.documents));
@@ -314,6 +342,7 @@ export class AppComponent {
       this.selectedId.set(p.pages[0]?.id ?? "");
     this.upsert(p);
     this.poll();
+    return p;
   }
   private normalizePacket(p: Packet): Packet {
     return {
@@ -496,7 +525,9 @@ export class AppComponent {
     }, 2000);
   }
   change(id: string, field: "type" | "businessReference", value: string) {
-    if (!this.editable()) return;
+    const document = this.documents().find(d => d.id === id);
+    if (!this.editable() || !document || document[field] === value) return;
+    this.error.set("");
     this.documents.update((ds) =>
       ds.map((d) => (d.id === id ? { ...d, [field]: value } : d)),
     );
@@ -544,48 +575,52 @@ export class AppComponent {
   async save(approve: boolean) {
     const packet = this.packet();
     if (!packet || !this.editable()) return;
+    this.packetBusy.set(true);
+    this.error.set("");
+    try {
+      await this.persistReview(packet, approve);
+    } catch (e) {
+      if (this.packet() === packet) this.reviewFailure(e, "Could not save. Your edits are preserved.");
+    } finally {
+      this.packetBusy.set(false);
+    }
+  }
+  private async persistReview(packet: Packet, approve: boolean): Promise<Packet> {
     const ids = this.documents().flatMap((d) => d.pageIds);
     if (
       ids.length !== packet.pages.length ||
       new Set(ids).size !== ids.length ||
       packet.pages.some((p) => !ids.includes(p.id))
     ) {
-      this.error.set(
+      throw new Error(
         "Every source page must belong to exactly one document. Refresh the packet to recover.",
       );
+    }
+    const review = { revision: packet.revision, documents: this.documents(), approve };
+    const put = () => firstValueFrom(this.http.put<Packet>("/api/packets/" + encodeURIComponent(packet.id) + "/review", review, { headers: this.headers }));
+    const saved = this.guidedReferenceReview()
+      ? await this.references.withClaim(packet, () => this.packet() === packet && this.documents() === review.documents, put)
+      : await put();
+    if (this.packet() !== packet || saved.id !== packet.id || saved.revision !== packet.revision + 1)
+      throw new Error("Could not confirm the saved revision. Refresh the packet.");
+    const accepted = this.accept(saved);
+    this.notice.set(saved.status === "approved" ? "Packet approved."
+      : packet.status === "approved" ? "Changes saved. Previous approval was cleared; approve this revised packet to export." : "Draft saved.");
+    if (this.historyOpen()) await this.loadHistory();
+    return accepted;
+  }
+  private reviewFailure(e: unknown, fallback: string) {
+    if (e instanceof ClaimUnavailable) {
+      this.notice.set("");
+      this.error.set(e.message + (this.dirty() ? " Your unsaved edits are still here." : ""));
       return;
     }
-    this.packetBusy.set(true);
-    this.error.set("");
-    try {
-      this.accept(
-        await firstValueFrom(
-          this.http.put<Packet>(
-            "/api/packets/" + encodeURIComponent(packet.id) + "/review",
-            { revision: packet.revision, documents: this.documents(), approve },
-            { headers: this.headers },
-          ),
-        ),
-      );
-      this.notice.set(
-        this.packet()?.status === "approved"
-          ? "Packet approved. The export is ready."
-          : packet.status === "approved"
-            ? "Changes saved. Previous approval was cleared; approve this revised packet to export."
-            : "Draft saved.",
-      );
-      if (this.historyOpen()) await this.loadHistory();
-    } catch (e) {
-      if (e instanceof HttpErrorResponse && e.status === 409) {
-        this.stale.set(true);
-        this.error.set(
-          "This packet changed in another session. Your edits are still here. Review or copy them before refreshing; refreshing will discard unsaved changes.",
-        );
-      } else
-        this.fail(e, "Could not save. Your edits are preserved. Try again.");
-    } finally {
-      this.packetBusy.set(false);
+    if (!(e instanceof HttpErrorResponse) || e.status !== 400) {
+      this.stale.set(true);
+      this.notice.set("");
+      fallback += " Refresh the packet before retrying." + (this.dirty() ? " Copy any edits you want to keep before refreshing." : "");
     }
+    this.fail(e, e instanceof Error && !(e instanceof HttpErrorResponse) ? `${e.message} ${fallback}` : fallback);
   }
   async retry() {
     const p = this.packet();
@@ -652,23 +687,46 @@ export class AppComponent {
     const selected = this.workflows.published().find(w => refKey(w) === this.reprocessSelection());
     return selected ? { workflowId: selected.id, workflowVersion: selected.version } : {};
   }
-  private async loadReferences(key: string) {
-    if (!key) { this.referenceResults.set([]); return; }
-    const id = key.split("@")[0];
-    const rows = await firstValueFrom(this.http.get<ShipmentCheck[]>("/api/references/packets/" + encodeURIComponent(id))).catch(() => [] as ShipmentCheck[]);
-    if (this.referenceKey() === key) this.referenceResults.set(rows);
-  }
-  async checkShipment() {
-    const doc = this.selectedDoc();
-    if (!doc || !this.editable()) return;
-    this.checkingShipment.set(true);
+  async checkShipment(selection?: { result: ReferenceResult; recordId: string }) {
+    const initial = this.packet(), doc = this.selectedDoc();
+    if (!initial || !doc?.businessReference.trim() || !this.referencePolicy() || !this.editable()) return;
+    if (selection && (this.dirty() || this.selectedReference() !== selection.result)) return;
+    this.packetBusy.set(true);
+    this.referenceAction.set(selection ? "Confirming the selected record…" : "Checking the reference…");
+    this.error.set("");
+    this.notice.set("");
+    const token = this.selectionToken;
+    let current = initial;
+    const stillSelected = () => this.packet() === current && this.selectionToken === token && this.selectedDoc()?.id === doc.id;
+    let saving = this.dirty();
     try {
-      if (this.dirty()) await this.save(false);
-      const p = this.packet();
-      if (!p || this.dirty()) return;
-      await firstValueFrom(this.http.post("/api/references/packets/" + encodeURIComponent(p.id) + "/lookup", { packetId: p.id, revision: p.revision, documentId: doc.id }, { headers: this.headers })).catch(() => undefined);
-      await this.loadReferences(this.referenceKey());
-    } finally { this.checkingShipment.set(false); }
+      if (saving) current = await this.persistReview(initial, false);
+      saving = false;
+      if (!stillSelected() || this.selectedDoc()?.businessReference !== doc.businessReference) return;
+      // A draft completes the old claim. Open and claim the exact saved revision.
+      await this.references.withClaim(current, stillSelected, () => selection
+        ? this.references.verify(current, selection.result, selection.recordId)
+        : this.references.lookup(current, doc));
+    } catch (e) {
+      if (stillSelected()) {
+        const validation = e instanceof HttpErrorResponse && e.status === 400;
+        this.reviewFailure(e, saving ? (validation ? "Correct the draft and try again." : "Draft save was not confirmed. Your edits are preserved.")
+          : selection ? "Verification was not confirmed." : "Reference check could not be completed.");
+      }
+    } finally {
+      this.referenceAction.set("");
+      this.packetBusy.set(false);
+    }
+  }
+  async clearVerifiedReference(result: ReferenceResult) {
+    if (!this.editable() || this.dirty() || this.selectedReference() !== result || result.status !== "verified") return;
+    this.useReference("");
+    await this.save(false);
+  }
+  refreshReviewAccess() {
+    if (this.busy() || this.stale()) return;
+    this.error.set("");
+    this.references.load(this.packet());
   }
   // Lowest page score in the document; scores are uncalibrated, so this only directs reviewer attention.
   classification(doc: Document) {

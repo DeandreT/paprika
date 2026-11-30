@@ -31,6 +31,13 @@ public sealed class PlatformReleaseIntegrationTests
         var reference = Assert.Single(
             await Get<ReferenceResult[]>(client, $"/api/references/packets/{setup.Packet.Id}")
         );
+        string reviewUrl = $"/api/references/packets/{setup.Packet.Id}/review?revision=";
+        var pending = await Get<ReferenceReview>(client, reviewUrl + setup.Packet.Revision);
+        Assert.False(pending.AllVerified);
+        Assert.False(pending.CanRelease);
+        Assert.Equal("approval", pending.ReleaseBlocker);
+        Assert.Equal("candidate", Assert.Single(pending.Results).Status);
+        Assert.Empty(pending.PreviouslyVerifiedDocumentIds);
         await Post<ReferenceResult>(
             client,
             $"/api/references/packets/{setup.Packet.Id}/verify",
@@ -43,6 +50,13 @@ public sealed class PlatformReleaseIntegrationTests
             )
         );
         var approved = await Review(client, setup.Packet, true);
+        await Blocked(client, reviewUrl + setup.Packet.Revision);
+        var ready = await Get<ReferenceReview>(client, reviewUrl + approved.Revision);
+        Assert.True(ready.AllVerified);
+        Assert.True(ready.CanRelease);
+        Assert.Null(ready.ReleaseBlocker);
+        Assert.Equal(approved.Revision, Assert.Single(ready.Results).Revision);
+        Assert.Equal("verified", ready.Results[0].Status);
         string download = Download(approved);
         using var pdf = await client.GetAsync(download);
         Assert.Equal(HttpStatusCode.OK, pdf.StatusCode);
@@ -106,6 +120,11 @@ public sealed class PlatformReleaseIntegrationTests
         var edited = await Review(client, approved, false);
         Assert.Equal("review", edited.Status);
         Assert.Equal(approved.Revision + 1, edited.Revision);
+        var changed = await Get<ReferenceReview>(client, reviewUrl + edited.Revision);
+        Assert.False(changed.CanRelease);
+        Assert.False(changed.AllVerified);
+        Assert.Empty(changed.Results);
+        Assert.Equal(reference.DocumentId, Assert.Single(changed.PreviouslyVerifiedDocumentIds));
         await Blocked(client, $"/api/packets/{approved.Id}/export");
         await Blocked(client, download);
         // Historical successful ZIP bytes remain an exact approved-revision artifact.
@@ -172,6 +191,199 @@ public sealed class PlatformReleaseIntegrationTests
         );
         using var released = await client.GetAsync($"/api/packets/{approved.Id}/export");
         Assert.Equal(HttpStatusCode.OK, released.StatusCode);
+        // Missing extraction for an already-approved revision still blocks release even
+        // with a current, verified reference and a previously successful export.
+        var store = app.Services.GetRequiredService<Store>();
+        using (var c = new SqliteConnection(store.ConnectionString))
+        {
+            c.Open();
+            using var q = c.CreateCommand();
+            q.CommandText =
+                "DELETE FROM extraction_objects WHERE kind='run' AND json_extract(json,'$.packetId')=$id AND json_extract(json,'$.packetRevision')=$revision";
+            q.Parameters.AddWithValue("$id", approved.Id);
+            q.Parameters.AddWithValue("$revision", approved.Revision);
+            Assert.True(q.ExecuteNonQuery() > 0);
+        }
+        var review = await Get<ReferenceReview>(
+            client,
+            $"/api/references/packets/{approved.Id}/review?revision={approved.Revision}"
+        );
+        Assert.True(review.AllVerified);
+        Assert.False(review.CanRelease);
+        Assert.Equal("extraction", review.ReleaseBlocker);
+        await Blocked(client, $"/api/packets/{approved.Id}/export");
+    }
+
+    [Theory]
+    [InlineData("$.documentHash")]
+    [InlineData("$.workflowHash")]
+    public async Task EveryCurrentDocumentNeedsVerifiedEvidenceWithBothDigests(string missingField)
+    {
+        using var fixture = new ConnectorTestFixture();
+        var service = fixture.References;
+        var dataset = service.Create(
+            new("orders", "Orders", false, [new("001", "one", "Order one")])
+        );
+        var packet = fixture.Ready(
+            new("local", dataset.Id, dataset.Version, dataset.Hash, RequireVerified: true)
+        );
+        var first = packet.Documents[0];
+        first.BusinessReference = "001";
+        var page = new Page();
+        var second = new Document
+        {
+            Type = first.Type,
+            BusinessReference = "001",
+            PageIds = [page.Id],
+        };
+        packet.Pages.Add(page);
+        packet.Documents.Add(second);
+        fixture.Store.Save(packet);
+        var lookups = await service.LookupAsync(new(packet.Id, packet.Revision), default);
+        void Verify(Document document)
+        {
+            var lookup = lookups.Single(r => r.DocumentId == document.Id);
+            service.Verify(new(packet.Id, packet.Revision, document.Id, lookup.ResultHash, "one"));
+        }
+
+        Verify(first);
+        var partial = service.Review(packet.Id, packet.Revision);
+        Assert.False(partial.AllVerified);
+        Assert.False(partial.CanRelease);
+        Assert.Equal("references", partial.ReleaseBlocker);
+        Assert.Equal("candidate", partial.Results.Single(r => r.DocumentId == second.Id).Status);
+        Verify(second);
+        Assert.True(service.Review(packet.Id, packet.Revision).CanRelease);
+
+        // Simulate an older stored verified row, keeping the history and status intact.
+        using (var c = new SqliteConnection(fixture.Store.ConnectionString))
+        {
+            c.Open();
+            using var q = c.CreateCommand();
+            q.CommandText =
+                "UPDATE reference_results SET json=json_remove(json,$field) WHERE packet_id=$id AND document_id=$doc";
+            q.Parameters.AddWithValue("$field", missingField);
+            q.Parameters.AddWithValue("$id", packet.Id);
+            q.Parameters.AddWithValue("$doc", second.Id);
+            Assert.Equal(1, q.ExecuteNonQuery());
+        }
+        var blocked = service.Review(packet.Id, packet.Revision);
+        Assert.False(blocked.CanRelease);
+        Assert.False(blocked.AllVerified);
+        Assert.Equal("references", blocked.ReleaseBlocker);
+        Assert.Equal("verified", blocked.Results.Single(r => r.DocumentId == first.Id).Status);
+        var stale = blocked.Results.Single(r => r.DocumentId == second.Id);
+        Assert.Equal("stale", stale.Status);
+        Assert.Empty(stale.Matches);
+        Assert.Empty(stale.CandidateReferences!);
+        Assert.Empty(stale.ResultHash);
+        Assert.Throws<InvalidOperationException>(() => Verify(second));
+        Assert.Equal(
+            "verified",
+            service.Results(packet.Id).Single(r => r.DocumentId == second.Id).Status
+        );
+        Assert.Throws<WorkflowException>(() => PlatformReleaseGate.Ensure(fixture.Store, packet));
+
+        await service.LookupAsync(new(packet.Id, packet.Revision, second.Id), default);
+        var repaired = service.Review(packet.Id, packet.Revision);
+        Assert.False(repaired.CanRelease);
+        Assert.Equal("candidate", repaired.Results.Single(r => r.DocumentId == second.Id).Status);
+        Verify(second);
+        Assert.True(service.Review(packet.Id, packet.Revision).CanRelease);
+    }
+
+    [Fact]
+    public async Task ReviewSuggestsOnlyEligibleDocumentLocalValuesUntilTheReviewerSavesOne()
+    {
+        using var fixture = new ConnectorTestFixture();
+        var service = fixture.References;
+        var data = service.Create(
+            new("shipments", "Shipments", false, [new("001", "one", "Shipment one")])
+        );
+        var packet = fixture.Ready(
+            new("local", data.Id, data.Version, data.Hash, IdentifierKinds: ["shipment", "order"])
+        );
+        packet.Workflow = packet.Workflow! with { RequiredIdentifierKinds = ["shipment"] };
+        packet.Status = "review";
+        var doc = Assert.Single(packet.Documents);
+        packet.IdentifierCandidates =
+        [
+            new("order", "wrong-kind", doc.PageIds, ""),
+            new("shipment", "wrong-document", ["elsewhere"], ""),
+            new("shipment", "001", doc.PageIds, ""),
+        ];
+        fixture.Store.Save(packet);
+        await service.LookupAsync(new(packet.Id, packet.Revision), default);
+        var single = Assert.Single(service.Review(packet.Id, packet.Revision).Results);
+        Assert.Equal("candidate", single.Status);
+        Assert.Equal(new[] { "001" }, single.CandidateReferences);
+        Assert.Throws<InvalidOperationException>(() =>
+            service.Verify(new(packet.Id, packet.Revision, doc.Id, single.ResultHash, "one"))
+        );
+        packet.IdentifierCandidates.Add(new("shipment", "002", doc.PageIds, ""));
+        fixture.Store.Save(packet);
+        await service.LookupAsync(new(packet.Id, packet.Revision), default);
+        var multiple = Assert.Single(service.Review(packet.Id, packet.Revision).Results);
+        Assert.Equal("ambiguous", multiple.Status);
+        Assert.Equal(new[] { "001", "002" }, multiple.CandidateReferences);
+
+        // A historical identifier-only row may offer a value no longer eligible on this document.
+        packet.IdentifierCandidates.RemoveAt(packet.IdentifierCandidates.Count - 1);
+        fixture.Store.Save(packet);
+        var stale = Assert.Single(service.Review(packet.Id, packet.Revision).Results);
+        Assert.Equal("stale", stale.Status);
+        Assert.Empty(stale.Matches);
+        Assert.Empty(stale.CandidateReferences!);
+    }
+
+    [Fact]
+    public async Task ReviewChecksLiveHttpProfileWithoutCallingOrDisclosingIt()
+    {
+        using var fixture = new ConnectorTestFixture();
+        var calls = 0;
+        await using var server = new ConnectorHttpDouble(async context =>
+        {
+            Interlocked.Increment(ref calls);
+            await JsonSerializer.SerializeAsync(
+                context.Response.OutputStream,
+                new[] { new ReferenceEntry("001", "one", "Example order") },
+                Contract.Json
+            );
+        });
+        fixture.SetConnector("orders", "httpLookup", endpoint: server.Url);
+        var service = new ReferenceService(fixture.Store, fixture.Catalog);
+        var packet = fixture.Ready(
+            new(
+                "http",
+                ConnectorId: "orders",
+                RequireVerified: true,
+                ConnectorBindingHash: fixture.Catalog.BindingHash("orders")
+            )
+        );
+        packet.Documents[0].BusinessReference = "001";
+        fixture.Store.Save(packet);
+        var lookup = Assert.Single(
+            await service.LookupAsync(new(packet.Id, packet.Revision), default)
+        );
+        service.Verify(
+            new(packet.Id, packet.Revision, lookup.DocumentId, lookup.ResultHash, "one")
+        );
+        Assert.True(service.Review(packet.Id, packet.Revision).CanRelease);
+
+        const string rebound = "https://example.invalid/private-lookup";
+        fixture.SetConnector("orders", "httpLookup", endpoint: rebound);
+        var blocked = service.Review(packet.Id, packet.Revision);
+        Assert.False(blocked.AllVerified);
+        Assert.False(blocked.CanRelease);
+        Assert.Equal("references", blocked.ReleaseBlocker);
+        Assert.Equal("stale", Assert.Single(blocked.Results).Status);
+        Assert.Empty(blocked.Results[0].Matches);
+        Assert.Equal("verified", Assert.Single(service.Results(packet.Id)).Status);
+        Assert.Throws<WorkflowException>(() => PlatformReleaseGate.Ensure(fixture.Store, packet));
+        var json = JsonSerializer.Serialize(blocked, Contract.Json);
+        Assert.DoesNotContain(server.Url, json);
+        Assert.DoesNotContain(rebound, json);
+        Assert.Equal(1, calls);
     }
 
     [Fact]

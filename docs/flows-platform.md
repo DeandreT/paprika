@@ -52,4 +52,4 @@ Register `CaseStore`, `FlowEngine`, `FlowLibrary` and `IOperationsRetentionParti
 
 Retention declares every owned table. Explicit membership, retained case-history provenance and nonterminal current-revision flow records block packet purge. Removable packet proposals and flow ledgers are deleted in the supplied retention transaction once blockers are clear. Superseded revision graphs cannot resume as the current packet. The reusable library is global configuration, not packet data.
 
-Owned tests cover cross-submission completeness, source evidence, scope/access, stale/concurrent membership, explicit refresh history, verified-only collation, invalid graphs, safe reusable operations, conditional routes, concurrent executors, retry/restart, exact revision isolation, immutable library/accepted definitions and a real `PlatformPipeline` extraction-to-approval/output continuation.
+Run `dotnet test server.Tests --filter "FullyQualifiedName~CaseFlow|FullyQualifiedName~CaseStoreTests|FullyQualifiedName~FlowEngineTests|FullyQualifiedName~FlowPipelineTests"` for the case/flow API, membership, retention and approval-pipeline checks.

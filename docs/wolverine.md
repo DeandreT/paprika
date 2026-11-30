@@ -1,18 +1,18 @@
 # Wolverine durable messaging
 
-The backend uses **WolverineFx 6.64.0**, **WolverineFx.Sqlite 6.64.0** and **WolverineFx.RuntimeCompilation 6.64.0**. These packages have .NET 10 assets and MIT licenses. RuntimeCompilation bundles Roslyn for handler-adapter compilation; no separate source-generation command or broker is needed for this local release.
+The backend uses WolverineFx, its SQLite persistence and its Roslyn runtime compiler. Local queues need no separate broker or source-generation step.
 
 ## Responsibilities
 
-Wolverine's persisted inbox/outbox, local queues, retries and dead-letter storage handle message orchestration. Packet state, original files, OCR checkpoints, review history, approval snapshots, delivery receipts and artifact hashes remain application records. The user-facing packet inbox is a review screen; it is distinct from Wolverine's message inbox.
+Wolverine stores messages, retries and dead letters. Paprika owns packet state, originals, OCR checkpoints, review history, approvals, receipts and artifact hashes. The reviewer's inbox lists packets, not messages.
 
-Application mutations that create work commit the relevant message in the same SQLite transaction. `DurableQueue` enlists a Wolverine `MessageContext` through `DatabaseEnvelopeTransaction`, sends the command, and commits the business row, generation mapping and envelope together. These local destinations persist into Wolverine's durable inbox through its transactional outbox integration. The post-commit flush is best-effort: failure leaves recoverable work and cannot delete accepted originals. No external outgoing transport is configured. The former recurring business-status polling workers are replaced by durable commands and a startup migration for older data.
+`DurableQueue` enlists `MessageContext` through `DatabaseEnvelopeTransaction`: the business row, generation and command envelope commit together in SQLite. A failed post-commit flush leaves recoverable work and accepted originals intact.
 
-Work is linked to an application generation so a delayed message from an earlier retry cannot execute newly queued work. Operator replay atomically claims the old dead letter, resets the appropriate failed business record and persists a new-generation command. The original dead letter is then archived through Wolverine; the claim prevents duplicate replay even if archiving is interrupted.
+Replay claims the dead letter, resets the failed record and queues a new generation atomically. An old generation cannot execute new work; an interrupted archival cannot replay the claimed letter twice.
 
-Processing, simulated delivery and approval continuation have separate queues, each limited to one concurrent handler for this single-process application. Messages carry identifiers rather than files, OCR text or credentials. Handlers reload current business state and retain business-level duplicate/terminal-state protections. Configured folder/HTTP connectors use their separate persistent delivery ledger described in `connectors-platform.md`.
+Processing, simulated delivery and approval continuation each have a local queue with one concurrent handler. Messages contain IDs; handlers reload state and skip obsolete or completed work. [Folder and HTTP deliveries](connectors-platform.md#actual-delivery-and-receipts) use a separate ledger.
 
-`ContinuePlatformFlow` is committed atomically with approval. Its generation and exact approved revision are checked before execution; completed commands and stale revisions are no-ops. The continuation ledger tracks queued/running/completed/failed work without changing the packet's approved status. Failure replay requires the same currently approved revision, resets failed flow blocks and queues a new generation in one transaction. Deterministic output identity prevents duplicate artifacts after retry. Retention distinguishes permanent terminal-generation records from pending envelopes, active continuation and replayable failures.
+`ContinuePlatformFlow` commits with approval and checks its generation and exact approved revision. A failed continuation leaves approval intact. Replay requires that same approved revision; it resets failed blocks and queues a new generation together. Stable output identities prevent duplicate artifacts. Retention distinguishes terminal records from pending envelopes, active work and replayable failures.
 
 ## Failures and replay
 
@@ -22,7 +22,7 @@ Processing, simulated delivery and approval continuation have separate queues, e
 - Cancellation and prior approvals are not bypassed by delayed or replayed messages.
 - Delivery simulation includes `success`, `transient-once`, `transient-always` and `reject`. The repeated-failure scenario will exhaust again after replay; replay does not change its scenario.
 
-Failure finalization is atomic as well: deleting the pending envelope and writing its dead letter share an explicit SQLite transaction. This release uses Wolverine's persistence command builders inside that transaction, rather than relying on separate statements. If dead-letter storage fails, the original envelope remains recoverable; a terminal-failure header is persisted alongside the failed business checkpoint. Fault finalization retries every three seconds until storage recovers, without repeating provider work. This storage-recovery loop is separate from the bounded business retries. A regression test deliberately rejects the dead-letter insert to cover this failure window.
+Removing a pending envelope and recording its dead letter share a transaction. If storage fails, the envelope remains recoverable with a terminal-failure marker on the business checkpoint. Finalization retries every three seconds until storage recovers, without another provider call.
 
 `GET /api/messaging` reports mode `durable-local`, processing/delivery/continuation queue counts and up to 100 eligible current-generation dead letters. Counts include ready, in-flight and scheduled inbox rows, excluding handled deduplication receipts. Pagination skips claimed/superseded letters before applying the result limit, then reconciles their deferred archival through Wolverine; stale entries cannot hide current failures. Each dead letter exposes its message ID/type, related packet/delivery IDs, failure timestamp and a safe reason. Continuation entries additionally identify the approved packet revision. Raw envelopes, document content, provider responses and exception stacks are not exposed.
 
@@ -30,20 +30,11 @@ Failure finalization is atomic as well: deleting the pending envelope and writin
 
 ## Existing data and recovery
 
-Stop the previous application and take an offline backup before upgrading. Legacy delivery data is imported into the active database non-destructively; original source files, approved histories and delivery ZIP paths are retained. Startup migration must not purge message storage, duplicate old deliveries or re-import stale records on subsequent starts.
-
-Keep earlier release packages, but do not run an older binary against a data directory already changed by a newer version. A rollback uses the earlier release with a separate restored pre-upgrade backup. This local application still supports only one active process per data directory.
-
-Back up the complete stopped data directory, including SQLite WAL files and Wolverine message state. Restoring only packet JSON would discard pending retries and dead letters. See `docs/recovery.md`.
+Startup imports legacy delivery records without replacing source files, approved history or ZIPs; subsequent starts must not duplicate them. Preserve the stopped data tree, including pending retries and dead letters. Follow the [backup, upgrade and rollback procedure](recovery.md) before changing versions.
 
 ## Repeatable checks
 
-- `scripts/verify.ps1`: formatting, backend durability/transaction/replay tests, evaluator checks and Angular build.
-- `scripts/acceptance.ps1 -PackageDirectory <release>`: actual browser/API processing, automatic retry, dead-letter inspection/replay and OpenAPI checks.
-- `scripts/recovery-check.ps1 -PackageDirectory <release> -SeedPackageDirectory <previous-release>`: prior data migration, restored originals/history/artifacts, new work and repeated-startup stability.
-- `scripts/durability-check.ps1 -PackageDirectory <release>`: force-stop with a real pending retry, use a read-only SQLite probe to prove that generation is still pending with no dead letter, back up/restore into a new directory, verify further attempts and exhaustion, restart with a dead letter, and replay it while preserving approved history. Requires Python 3 for the stopped-state assertion.
-
-No live OCR/Jev accuracy, external downstream acknowledgment, multi-node deployment or exactly-once external delivery is claimed.
+Use `scripts/verify.ps1` for backend tests and `scripts/acceptance.ps1 -PackageDirectory <release>` for browser/API retry and replay. The [isolated recovery checks](recovery.md#repeatable-isolated-verification) verify migration and a real pending retry across forced shutdown, restore and replay.
 
 ## Wolverine license notice
 

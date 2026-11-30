@@ -542,9 +542,11 @@ public sealed class OperationsPlatformStore
             ? Decode<OperationsTask>(existingJson)
             : null;
         var now = DateTimeOffset.UtcNow;
-        var policy = packet.EffectiveWorkflow.Capabilities?.Operations;
-        var task = existing is null
-            ? new OperationsTask(
+        OperationsTask task;
+        if (existing is null)
+        {
+            var policy = packet.EffectiveWorkflow.Capabilities?.Operations;
+            task = new OperationsTask(
                 Guid.NewGuid().ToString("N"),
                 packet.Id,
                 packet.EffectiveWorkflow.Id,
@@ -559,10 +561,7 @@ public sealed class OperationsPlatformStore
                 null,
                 [new(now, identity.Name, "review requested", 1)],
                 policy?.LeaseSeconds ?? 900
-            )
-            : existing;
-        if (existing is null)
-        {
+            );
             using var insert = Command(
                 c,
                 tx,
@@ -574,21 +573,24 @@ public sealed class OperationsPlatformStore
             );
             insert.ExecuteNonQuery();
         }
-        else if (task.State is "completed" or "superseded")
+        else
         {
-            task = Event(
-                task with
-                {
-                    State = "available",
-                    Outcome = null,
-                    ClaimedBy = null,
-                    LeaseUntil = null,
-                },
-                now,
-                identity.Name,
-                "review reopened"
-            );
-            Save(c, tx, task);
+            task = Expire(existing, now);
+            if (task.State is "completed" or "superseded")
+                task = Event(
+                    task with
+                    {
+                        State = "available",
+                        Outcome = null,
+                        ClaimedBy = null,
+                        LeaseUntil = null,
+                    },
+                    now,
+                    identity.Name,
+                    "review reopened"
+                );
+            if (task != existing)
+                Save(c, tx, task);
         }
         tx.Commit();
         return task;

@@ -1,12 +1,10 @@
 # Multiple classification workflows
 
-This release separates reusable **document types**, **classification releases**, and **workflows**. A workflow determines how an uploaded packet is classified and assembled. Every accepted run keeps a frozen copy of the configuration it used.
+A **workflow** selects a **classification release** (a set of versioned document types), provider and rules for splitting a packet. Each accepted packet keeps its own frozen configuration.
 
 ## Configure a process
 
 Workflow editing opens in **Guided** mode: Basics, Documents, Review rules, then Finish. Each step occupies its own page with Back/Next navigation. Save drafts at any step; preview and publish from Finish. **Advanced** shows the complete editor, including provider settings and processing capabilities. Switching modes keeps current edits.
-
-The header's light/dark switch follows the system preference initially and remembers an explicit choice in the browser.
 
 1. Create document-type definitions in the workflow management screen. Give each a stable ID, name, description, keyword hints and classification instructions. Include the built-in `unknown` definition in every release.
 2. Configure each type's splitting policy, or select **inherit** to use the workflow default. Save and publish the type versions you intend to use.
@@ -31,7 +29,7 @@ The initial General logistics workflow preserves existing simulation behavior. I
 | Last | End a document when the configured last-page pattern matches. |
 | Identifier | Start a new document when the first captured identifier changes. |
 
-Rules operate within source-file boundaries. Reviewers can manually join pages across files or reassemble interleaved pages. Missing or conflicting evidence produces review reasons, and original pages are retained. Unknown types require review. All exports require explicit approval.
+Rules operate within source-file boundaries. Reviewers can join pages across files or reassemble interleaved pages. Missing or conflicting evidence produces review reasons; unknown types need review. Export requires approval of the current revision. Human approval is the default; [selective automation](quality-platform.md#policy) has additional gates.
 
 The split-policy selector shows a short explanation and example for the selected policy. Marker-based policies include expandable pattern help. Manual review starts with separate pages so the reviewer can merge them into documents.
 
@@ -57,16 +55,10 @@ Previewing a draft helps test rule behavior; it does not measure live OCR or mod
 
 ## Providers and review
 
-Simulation extracts embedded PDF text and uses configured local rules. Scanned pages without text remain unknown. For a live workflow, choose Jev, OpenAI Decisions, or a configured self-hosted classifier and review its model. The workflow keeps that pair even when other provider keys are added. Credentials are never stored in workflow definitions or snapshots. Readiness means configuration is present, not that a live service has authenticated the key. See [provider configuration](providers.md).
+Simulation uses embedded text and local rules; scans without text remain unknown. Live workflows pin the classifier and model without storing credentials. For choices and readiness checks, see [provider configuration](providers.md).
 
 Enabled identifier kinds control candidate extraction. Required kinds add review reasons when evidence is missing. Conflicting candidates remain visible for manual business-reference assignment. Workflow-specific type choices apply when reviewing both current and historical runs.
 
 ## Evaluation and operations
 
-Workflow summaries distinguish versions and report packet states and reviewer corrections. The evaluator retains only workflow/release IDs, versions and the snapshot hash, together with the test-run marker; prompts and definition contents are excluded from aggregate reports. Optional ground-truth workflow identity can reject scoring against the wrong configuration. Older snapshots without workflow metadata report null provenance.
-
-Run the packaged acceptance suite, synthetic benchmark and recovery checks as described in the README. The workflow durability check changes and archives a workflow before forcing termination, then verifies that restore, retry, replay and linked reprocessing preserve the original snapshot.
-
-## Design references
-
-Workflow versions pin definitions and split rules so a packet can be reviewed against the configuration used at intake.
+Workflow summaries distinguish versions, packet states and reviewer corrections. The repository's `docs/evaluation.md` describes scoring against an exact workflow identity; older snapshots report null provenance. The [durability check](recovery.md#repeatable-isolated-verification) exercises restored work after a workflow version changes.

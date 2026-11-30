@@ -11,9 +11,15 @@ Open **Menu** for Guided review, Advanced workspace, workflow management, platfo
 
 Guided review uses the available screen width, with the document as the main canvas and a narrow labels panel. **Fit page** shows the whole source page; the zoom controls enlarge it for closer inspection, with scrolling available while zoomed. On a phone, **Details** opens the labels panel below the source. Page navigation and document navigation remain separate.
 
-For a workflow with [field extraction](extraction-platform.md#review-a-field), compare the selected document's source evidence with the value intended for delivery. Choose **Wrong text selected** to point to the correct passage, **Text read incorrectly** to enter a replacement while keeping the source passage, or **Omit from delivery** to clear the value for this document. Add a note explaining the change. Saving a field correction advances the packet revision; check the final values before approving.
+For a workflow with extraction, [compare each field with its source and correct it if needed](extraction-platform.md#review-a-field). A saved field correction advances the packet revision; check the final values before approving.
 
-Use **Advanced** for page splitting/reorganization, reference verification, history, delivery and platform tools. Switching views preserves current document grouping edits. Returning to Guided keeps the selected document. The Advanced inbox holds workflow selection, upload and sample intake.
+## Check a reference
+
+If the workflow has a reference lookup, you can check a document in Guided **Review**. When the workflow requires a shipment ID, enter the **Shipment ID** and choose **Check shipment**. Otherwise, enter the **Business reference** and choose **Check reference**. **One matching record. Not verified.** means you still need to choose **Verify record** beside the correct match. If several records match, compare their IDs and labels first. If two matches share a record ID, check the source data; Guided can't distinguish those records.
+
+## Reorganize pages
+
+Use **Advanced** for page splitting/reorganization, history, delivery and platform tools. Switching views preserves current document grouping edits. Returning to Guided keeps the selected document. The Advanced inbox holds workflow selection, upload and sample intake.
 
 In Advanced, drag a page to change its position or move it into another document. Drop it in **New document** to separate it into a new group immediately after its original document. Moving the last page out of a group removes that empty group. The moved page stays selected. On touch screens, hold briefly before dragging.
 
@@ -21,4 +27,4 @@ In Advanced, drag a page to change its position or move it into another document
 
 Processing, upload retries, approval and downloads use the same API operations as Advanced. Failed processing can be retried; rejected approval keeps the edits and offers Advanced tools. Changing an approved packet requires a new approval before export.
 
-Workflow setup separately uses the Basics, Documents, Review rules and Finish wizard. Split policies include an explanation and example for the current selection.
+To change the rules for future packets, use the [workflow editor](workflows.md#configure-a-process).

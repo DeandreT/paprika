@@ -5,7 +5,7 @@ import { firstValueFrom } from 'rxjs';
 
 interface Entry { reference: string; recordId: string; label: string; }
 interface Dataset { id: string; version: number; name: string; synthetic: boolean; hash: string; entries: Entry[]; }
-interface ReferenceResult { packetId: string; revision: number; documentId: string; reference: string; status: string; matches: Entry[]; provenance: string; datasetHash: string; synthetic: boolean; resultHash: string; candidateReferences: string[] | null; }
+export interface ReferenceResult { packetId: string; revision: number; documentId: string; reference: string; status: string; matches: Entry[]; provenance: string; datasetHash: string; synthetic: boolean; resultHash: string; candidateReferences: string[] | null; }
 interface Connector { id: string; kind: string; configured: boolean; requiresIdempotentReceiver: boolean; }
 interface Delivery { id: string; packetId: string; revision: number; connectorId: string; status: string; transportAcknowledged: boolean; businessStatus: string; receiptId: string | null; attempts: number; error: string | null; contentHash: string; }
 interface Imported { name: string; status: string; packetId: string | null; }

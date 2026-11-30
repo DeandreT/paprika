@@ -37,18 +37,10 @@ Set required fields based on the receiving contract. If names or addresses aren'
 
 ### Verify the synthetic handoff
 
-Use the [two-page receiving fixture](../tests/fixtures/receiving/) and the definition above in a simulation workflow. Generate the file with the original filename:
-
-```sh
-python tests/fixtures/receiving/generate_pdf.py synthetic-receiving.pdf
-```
-
-Upload it as one BOL. Choose **Text read incorrectly** to correct the carrier spelling to `Example Receiving Freight` and **Omit from delivery** to clear the optional `delivery_address`. Both actions retain the printed evidence. Approve, download the ZIP, and check it offline:
-
-```sh
-python scripts/check-receiving-export.py approved.zip
-```
-
-The checker reads only `fields.json` and `manifest.json`. It verifies the declared source digest, the six approved field values and statuses, and where the evidence points in the fixture's source text. It works with simulation exports generated on Windows or Linux. The receiving integration test separately opens the exported PDF, checks both pages, and verifies the delivered ZIP against the download. For receiver acceptance, queue the same revision to a configured test receiver using a published workflow (draft test runs cannot deliver), check its saved PO is `"00003003"` and its cleared address is null, then verify a replay returns the original receipt and leaves one record.
+1. [Generate the two-page fixture](../tests/fixtures/receiving/README.md) as `synthetic-receiving.pdf`. Upload it in Simulation using the receiving definition above. The test workflow groups both pages as one `bol` and requires no reference-identifier kinds.
+2. **If scoring extraction**, capture the prediction before making any edits: save the revision-1 packet response as `prediction.json`. From `GET /api/extraction/{packetId}`, save the raw object in `runs` identified by `currentConfiguredRunId` as `run.json`. Copy the [independent printed labels](../tests/fixtures/receiving/source-labels.json) to `truth.json`, replacing only `<packetId>` and `<sourceId>` with the packet ID and the two pages' common source ID. Those labels include the carrier typo and the printed delivery address.
+3. **Review the delivery values.** Choose **Text read incorrectly** to change `carrier` from `Example Receivng Freight` to `Example Receiving Freight`. Choose **Omit from delivery** to clear the optional `delivery_address`. Both decisions retain the original evidence span. Keep the PO as text, with its leading zeros.
+4. **Approve and check the download.** Save the ZIP as `approved.zip`. If scoring, also save the full `GET /api/extraction/{packetId}` response as `history.json`. Run the [offline fixture commands](../tests/fixtures/receiving/README.md#review-and-compare) from the repository root. The export checker reads `fields.json` and `manifest.json`: it verifies the declared source digest, six approved field values and statuses, and their evidence positions on Windows or Linux. The initial run should match all six **printed** labels; `reviewWork` should count two saved edits on one document. `expected.json` describes the approved download only.
+5. **Check the receiver separately.** `ReceivingFieldsDeliveryTests` checks all ZIP entries, both reconstructed PDF pages and the delivered bytes against the download. For receiver acceptance, queue the same approved revision to a configured test receiver using a published workflow (draft test runs cannot deliver). Check that the receiver saved PO `"00003003"` and a null delivery address. Replaying the delivery should return the original receipt and leave one record.
 
 An HTTP receiver should compute the content SHA-256, verify it against `X-Content-SHA256`, and store it with the `Idempotency-Key` and accepted record. A retry with the same key and bytes must return the same acknowledgement without creating another record. Reject a reused key with different bytes. The sender's `2xx` only confirms transport; record a [business receipt](connectors-platform.md#actual-delivery-and-receipts) after confirming the receiving system accepted the fields.

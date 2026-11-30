@@ -1,14 +1,14 @@
 # Evaluating paprika
 
-The synthetic demo verifies the workflow. Offline Simulation mode can exercise uploaded PDFs/images without provider access; its local text/rule results are not Jev or Azure OCR results. Neither mode measures provider accuracy. Keep simulation results separate from later live-provider evaluations.
+Score the original prediction against independent labels. Keep synthetic demo, local Simulation and Live provider results separate.
 
 ## Sample set
 
-Collect representative PDFs/images from approved sources. Confirm the document-type definitions with reviewers, especially signed BOL versus POD. Start with 100–200 packets if available; this is a useful PoC dataset, not statistical proof of production readiness.
+Confirm document types with reviewers, especially signed BOL versus POD. A first sample of 100–200 authorized, representative packets can reveal failure modes; it does not establish production readiness.
 
 Include multipage documents, adjacent documents of the same type, continuation pages, mixed shipments, poor scans, blank pages, unknown types, and interleaved pages. Separate tuning and evaluation by packet and business transaction to avoid putting near-duplicates in both sets.
 
-Keep private paperwork outside the source tree and OneDrive execution directories. Do not commit sample customer documents.
+Keep private paperwork and OCR captures on approved local storage outside the checkout.
 
 ## Ground truth
 
@@ -17,7 +17,7 @@ For each packet, a reviewer labels:
 - Every source file and original page number.
 - Ordered pages belonging to each document.
 - Document type.
-- Business reference, if known (automatic business matching is outside this PoC).
+- Business reference, if known. Assignment and [verification against a record](connectors-platform.md#immutable-local-reference-data) are different outcomes.
 - For field evaluation, the expected scalar values or confirmed absences, labeled from the original pages.
 
 Use original source pages for field labels. An approved manifest can help identify pages, but `fields.json` and correction history contain delivery decisions and must not be used as extraction truth.
@@ -31,21 +31,21 @@ Use original source pages for field labels. An approved manifest can help identi
 - **Review effort:** measure actual saved corrections and review time separately. A prediction mismatch is not a reviewer action.
 - **Confidence:** compare observed correctness at confidence thresholds on held-out examples. Confidence is not a measured accuracy percentage.
 - **Latency:** upload to review-ready, with OCR and classification stages separated when available.
-- **Cost:** Azure pages billed plus Jev input/output tokens at the account's current rates. Do not use total packet latency as a billing estimate.
+- **Cost:** use billed pages and input/output tokens at the chosen providers' account rates. Latency does not measure cost.
 
-All PoC exports require manual approval. Use a separate offline analysis to estimate a possible future auto-approval policy; do not turn it on based only on synthetic examples or a small favorable sample.
+Evaluate with human approval. Synthetic results or a small favorable sample do not qualify a workflow for [automated approval](quality-platform.md#policy).
 
 ## Provider comparison
+
+To compare two recorded systems on the same original files, use the [paired comparison runner](compare-packets.md). It keeps pre-review and reviewed outcomes separate and does not require either system to be ground truth.
 
 Reuse cached OCR for repeat classification experiments. Record source hashes, taxonomy version, prompt version, resolved model name, provider settings, and evaluation-set version. Compare candidates against identical source pages and reviewer labels. Preserve previous predictions when reviewing or comparing results.
 
 ## Small offline scoring tool
 
-Before making any reviewer edits, save `GET /api/packets/{id}` as a local `prediction.json`. The tool evaluates the **frozen proposed documents** in that snapshot; a snapshot taken after correction would measure the reviewer instead of the model. Capture it when status is `review`, before the first save. Keep OCR-bearing snapshots in your approved local evidence location, not this repository.
+Save `GET /api/packets/{id}` as `prediction.json` at `status: "review"`, integer `revision: 1`, **before the first edit**. The scorer rejects processing, approved, corrected or unverifiable snapshots. Source page numbers must be positive integers.
 
-The scorer requires `status: "review"` and integer `revision: 1`; approved, corrected, processing and unverifiable snapshots are rejected. Source page numbers must be positive integers. These checks catch accidental reuse of reviewed output; they are not cryptographic proof of independent labels.
-
-Workflow-aware snapshots retain `{ id, version, releaseId, releaseVersion, hash }` in the report, plus the boolean `testRun` marker. The hash identifies the frozen configuration and must be a 64-character SHA-256 hexadecimal value. Add that same five-field `workflow` object to ground truth to require an exact configuration match. Group results by configuration identity and separate draft tests from published runs; do not pool different workflow versions into an unexplained accuracy result. Older snapshots without this metadata remain supported with `workflow: null`.
+The report retains `workflow: { id, version, releaseId, releaseVersion, hash }` and `testRun`. Add that five-field object to the truth labels to require an exact configuration match (64 hex digits for the SHA-256). Compare results by configuration and separate draft tests from published runs. Older snapshots report `workflow: null`.
 
 Create independent `truth.json` labels using source IDs and original page numbers from the snapshot:
 
@@ -64,23 +64,23 @@ Create independent `truth.json` labels using source IDs and original page number
 }
 ```
 
-Include every source page exactly once. Run:
+Include every source page exactly once. Run from the repository root, substituting the paths to your saved files:
 
 ```powershell
-python scripts/evaluate.py C:/local-evidence/prediction.json C:/local-evidence/truth.json
+python scripts/evaluate.py path/to/prediction.json path/to/truth.json
 ```
 
 The aggregate JSON includes page-type accuracy, per-type precision/recall, exact document reconstruction (including order), fully correct documents (including type), and missed/extra document starts. Null precision/recall means there are no applicable examples, not zero accuracy. Start counts are not a substitute for reconstruction metrics on interleaved documents. Without an extraction run, `extraction` is null. Without review history, `reviewWork` is null. The script does not measure confidence calibration, service cost or elapsed review time.
 
 ### Optional grouping labels
 
-To measure proposed grouping, add `"businessReference": "SYNTHETIC-LOAD-1"` (or `null` for unassigned) to **every** ground-truth document. Partial grouping labels are rejected; when none are supplied the report's `grouping` is null. The report measures exact reference assignment per page and precision/recall of linked page pairs. Unassigned pages do not form one common group. Pair metrics measure group structure; exact reference accuracy separately detects a structurally correct group assigned to the wrong reference. Neither validates a reference against systems. Current simulation deliberately leaves business references for manual review, so zero proposed grouping is an expected limitation rather than evidence of automatic matching.
+Add `"businessReference": "SYNTHETIC-LOAD-1"` (or `null` for unassigned) to every ground-truth document or to none. Partial labels are rejected; no labels yields `grouping: null`. Linked-page precision/recall measures group membership; exact assignment per page detects a correct group with the wrong reference. Unassigned pages do not form a group. Neither metric verifies a reference against another system.
 
 ### Optional pre-review extraction
 
-**Freeze two API responses before anyone saves a review or corrects a field.** Save the initial packet from `GET /api/packets/{id}`. From `GET /api/extraction/{id}`, save **one raw object** from `runs` for that packet, revision 1, and its configured extraction definition as `extraction-run.json`. The direct response to `POST /api/extraction/{id}/run` has the same shape if you deliberately run extraction before review. Never use approved `fields.json`, a correction response, a whole history response, or a mix of revisions as the prediction. Keep both captures local: OCR, values, and evidence can be private.
+Alongside the revision-1 packet, save **one raw object** from `GET /api/extraction/{id}` → `runs` for that packet, revision and configured definition as `extraction-run.json`. A pre-review `POST /api/extraction/{id}/run` response has the same shape. Do not substitute a whole history response, a correction or approved `fields.json`.
 
-The scorer checks the packet ID, integer revision, and the **top-level `workflowSha256` on both captures**. The server computes this digest from the entire effective workflow using the extraction store's serializer. `workflow.hash` is a different hash; do not substitute it, copy a digest from the run onto an old snapshot, or hash a pretty-printed workflow yourself. The run must contain exactly the definition frozen in `workflow.capabilities.extraction` (including its field kinds and document scope); each result must cite that policy's `sha256`. Older packet responses without the server digest can still be used for classification/grouping. These checks establish consistency between trusted API captures, not tamper-proof evidence for edited files.
+Both captures must agree on packet ID, integer revision and the server's **top-level `workflowSha256`**. Do not substitute `workflow.hash`, recompute a digest or copy one onto an older snapshot. The run must match the definition, kinds and scope in `workflow.capabilities.extraction`; each result cites its `sha256`. Older responses lacking the digest still support classification/grouping. Consistency checks do not authenticate edited files.
 
 Add a `fields` object to the independently labeled documents in `truth.json`, using names from the frozen definition. For example, with the [receiving definition](examples/receiving-fields.json):
 
@@ -98,10 +98,10 @@ Add a `fields` object to the independently labeled documents in `truth.json`, us
 }
 ```
 
-Here the address was **checked and confirmed absent**. An omitted field such as `carrier` is **unlabeled** and cannot earn credit or count as an error. Leaving out `fields` means no scalar labels for that document. Each label needs a supported `kind` (`text`, `number`, `date`, `boolean`) and an explicit `value`. Use nonblank JSON strings in the expected output format, e.g. `"1234.50"`, `"2026-11-13"`, or `"false"`; do not use JSON numeric or boolean values. Matching is exact, without trimming, case folding or numeric conversion: `"00003003"` and `"3003"` differ. Labels on document types outside the definition's scope, unknown names, and duplicate JSON keys are rejected.
+`null` means **checked and absent**. An omitted field is **unlabeled**; omitting `fields` leaves the document unscored for scalars. Supply a `kind` (`text`, `number`, `date`, `boolean`) and explicit `value`. Non-null values must be nonblank strings, e.g. `"1234.50"`, `"2026-11-13"` or `"false"`. Matching is exact: `"00003003"` and `"3003"` differ. Unknown names, out-of-scope types and duplicate JSON keys are rejected.
 
 ```powershell
-python -B scripts/evaluate.py C:/local-evidence/prediction.json C:/local-evidence/truth.json --extraction-run C:/local-evidence/extraction-run.json
+python -B scripts/evaluate.py path/to/prediction.json path/to/truth.json --extraction-run path/to/extraction-run.json
 ```
 
 Read `extraction` in this order:
@@ -116,19 +116,32 @@ Read `extraction` in this order:
 After review, save the **complete** `GET /api/extraction/{id}` response as `history.json`, with both `runs` and `corrections`. Keep the initial packet, independent labels and raw pre-review run unchanged. Add the history to the same command:
 
 ```powershell
-python -B scripts/evaluate.py C:/local-evidence/prediction.json C:/local-evidence/truth.json --extraction-run C:/local-evidence/extraction-run.json --review-history C:/local-evidence/history.json
+python -B scripts/evaluate.py path/to/prediction.json path/to/truth.json --extraction-run path/to/extraction-run.json --review-history path/to/history.json
 ```
 
-`reviewWork` counts explicit field correction events for this packet, workflow and exact definition. The scorer follows the event's `previousRunId`, nested `correction.runId`, `revision`, and `resultId` to the recorded field on the next revision. It counts each saved edit (including a repeat or a clear), once. Automatically carrying a previously corrected field through review, approval or a retry adds no edit. A correction on a reconstructed document after review still counts as work even if that document had no scorable initial field prediction.
+`reviewWork` counts each saved edit, including repeats, clears and edits on regrouped documents. It follows `previousRunId`, `correction.runId`, `revision` and `resultId` to the next revision's field under the same packet, workflow and definition. Carry-forward, approval and retry add no edit.
 
 The [two-page receiving example](../tests/fixtures/receiving/README.md) includes independent printed labels and separate approved-download expectations. It exercises both checks on the same packet.
 
-The section reports `explicitFieldCorrections` overall and per field, `documentsWithFieldCorrections` (distinct document IDs), and `packetHasFieldCorrections`. Without a history capture this measure is null; zero means the supplied history recorded no matching edit **as of capture**. An unlinked run containing corrected fields also gives null: an incomplete capture or a legacy rerun without recorded links cannot establish an edit count. Contradictory links, submitted values or effective evidence are rejected. `--review-history` can also be used without `--extraction-run`: it requires an initial run in the history to bind the packet and policy, but does not score any prediction from that history. When both files are supplied, history must include the supplied immutable initial run. The tool never outputs reviewed values, reasons or actor identities. A count of saved edits does not measure time spent reading, checking, splitting or approving paperwork.
+Read `explicitFieldCorrections` (overall and per field), `documentsWithFieldCorrections` (distinct IDs) and `packetHasFieldCorrections`. Zero means no matching edit **as of capture**. No history, or a corrected run without recorded links, yields null; contradictory links, values or evidence are rejected. `--review-history` alone needs an initial run to bind the packet and policy but scores no predictions. With both flags, history must include the supplied initial run. Reports omit reviewed values, reasons and actor identities. Counts do not measure review time.
 
-### Synthetic regression suite
+## Synthetic regression suite
 
-`scripts/benchmark.ps1` exercises independently labeled synthetic PDFs against the packaged Simulation API, scores initial proposals, and checks that manual correction can reconstruct the approved output. See `docs/benchmark.md` for cases, results and commands. This provides repeatable local regression evidence while sample evaluation remains deferred; its scores must not be reported as customer or live-provider accuracy.
+Use the packaged Simulation API for repeatable classification and export checks. [Publish the application](packaging.md), install test dependencies with `bun install --frozen-lockfile` in `tests/` (Bun 1.4.5), and free port 5080. From the repository root:
+
+```powershell
+pwsh -File scripts/benchmark.ps1
+# Optional: -PackageDirectory <published-folder> -ReportPath <new-json-path> -Python <python-executable>
+```
+
+Run without provider credentials in either the shell or the package configuration. The harness forces Simulation; the benchmark checks at startup that the API reports no configured OCR provider or classifier.
+
+The harness stops its isolated package and removes its private data. It needs .NET, Bun and Python, but no browser download. Its default report is `artifacts/benchmark-report.json`; later runs choose a new name. An explicit output path must not already exist. Reports contain counts, metrics and review requirements per synthetic case, without runtime packet IDs, timestamps or document text.
+
+[Ten fixed PDF cases](../tests/benchmark-cases.ts) cover five clear types, adjacent same-type documents, continuations, source boundaries, conflicting references, blank or ambiguous pages, interleaving and reversed order. The suite scores each revision-1 prediction against independent labels, sums counts before computing aggregate ratios, then applies the labels through review. It checks approved PDFs and ordered manifest membership, original predictions, candidates and history. Business-reference grouping is unlabeled (`grouping: null`); the conflicting-reference case checks that candidates survive without automatic assignment.
+
+Passing means preservation and correction checks succeeded. There is no accuracy pass threshold. Scores describe this default workflow on text-only synthetic PDFs, not live OCR, customer accuracy or other splitting policies. Keep workflow/version and test-run identity with each result. `tests/benchmark.config.ts` selects `*.benchmark.ts`; ordinary acceptance runs select `*.spec.ts`.
 
 ## Graduation criteria
 
-Agree on acceptable error rates, review rate, turnaround, cost, and supported document types with the workflow owner. A production rollout additionally needs shared authentication/authorization, customer access boundaries, retention, monitoring, durable shared storage, operational recovery, and downstream delivery controls.
+Agree on thresholds with the workflow owner and verify the [deployment acceptance criteria](requirements.md), including operational recovery and downstream acceptance.
