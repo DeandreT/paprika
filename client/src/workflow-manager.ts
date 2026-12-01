@@ -4,7 +4,7 @@ import { FormsModule } from "@angular/forms";
 import { MatButtonModule } from "@angular/material/button";
 import { firstValueFrom } from "rxjs";
 import { CatalogEntry, CatalogKind, Config, Packet, VersionRef } from "./models";
-import { WorkflowStore, apiError, classifierInfo, classifierNames, normalizeEntry, refKey, splitPolicy } from "./workflow-store";
+import { WorkflowStore, apiError, classifierInfo, classifierNames, normalizeEntry, pageReaderInfo, pageReaderNames, refKey, splitPolicy } from "./workflow-store";
 import { SplitEditorComponent } from "./split-editor";
 import { CapabilityEditorComponent } from "./capability-editor";
 
@@ -49,12 +49,21 @@ export class WorkflowManagerComponent {
   identifiers = ["load", "shipment", "order", "bol", "receipt", "mc", "dot", "trailer", "container", "chassis"];
   refKey = refKey;
   classifierNames = classifierNames;
+  pageReaderNames = pageReaderNames;
+  availableReaders = computed(() => this.store.catalog().pageReaders.filter(reader =>
+    this.editor()?.workflow?.mode === "live" || reader.id === "tesseract"));
+  reader = computed(() => {
+    const workflow = this.editor()?.workflow;
+    return workflow ? pageReaderInfo(workflow, this.store.catalog().pageReaders, this.config()?.ocrConfigured === true) : null;
+  });
   classifier = computed(() => {
     const entry = this.editor();
     return entry?.workflow?.mode === "live" ? classifierInfo(entry.workflow, this.store.catalog().classifierProviders, entry) : null;
   });
   bindingIssue = computed(() => {
     if (this.editor()?.classifierBindingNeedsRepair) return "Choose a classifier to replace the copied binding, then save the draft.";
+    const workflow = this.editor()?.workflow;
+    if (workflow?.providerProfile === "local" && !workflow.pageReader) return "Choose an explicit page reader for local keyword classification in Live mode.";
     const classifier = this.classifier();
     return classifier && !classifier.modelMatches ? classifier.status : "";
   });
@@ -179,8 +188,24 @@ export class WorkflowManagerComponent {
     if (!entry || !workflow) return;
     delete entry.classifierBindingNeedsRepair;
     workflow.mode = mode;
+    if (mode === "simulation" && workflow.pageReader !== "tesseract") {
+      delete workflow.pageReader;
+      delete workflow.pageReaderModel;
+    }
     workflow.providerProfile = mode === "simulation" ? "default" : "";
     workflow.model = mode === "simulation" ? "local-simulation-1" : "";
+    this.markDirty();
+  }
+  chooseReader(id: string) {
+    const workflow = this.editor()?.workflow;
+    if (!workflow || this.locked()) return;
+    const reader = this.availableReaders().find(candidate => candidate.id === id);
+    delete workflow.pageReader;
+    delete workflow.pageReaderModel;
+    if (reader) {
+      workflow.pageReader = reader.id;
+      if (reader.model) workflow.pageReaderModel = reader.model;
+    }
     this.markDirty();
   }
   chooseClassifier(id: string) {

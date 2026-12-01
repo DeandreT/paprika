@@ -97,6 +97,6 @@ Host mapping: `MapExtractionEndpoints`, `MapRecognitionEndpoints`, `MapPreproces
 
 ## Offline regression coverage
 
-`FieldCorrectionApiTests` exercises packet-scoped history and correction writes, including rejected evidence and stale revisions. Run `bun test tests/field-review.test.ts` from the repository root for source coordinates and typed value handling. With a local simulation server and client running, `bun --bun run test field-correction-review.spec.ts -g "corrects fields"` from `tests/` exercises all three choices through Guided review, reopens the saved packet, approves it and reads the downloaded ZIP.
+`FieldCorrectionApiTests` exercises packet-scoped history and correction writes, including rejected evidence and stale revisions. Run `bun test tests/field-review.test.ts` from the repository root for source coordinates and typed value handling. With a local simulation server and client running, `bun run test field-correction-review.spec.ts -g "corrects fields"` from `tests/` exercises all three choices through Guided review, reopens the saved packet, approves it and reads the downloaded ZIP.
 
 For matched screenshots, set `PAPRIKA_FIELD_REVIEW_PROOF_DIR` and point `PAPRIKA_TEST_URL` at the baseline UI with an isolated Simulation database. Run the spec with `-g "baseline screenshot"`. Open the comparison UI on that same database, set `PAPRIKA_FIELD_REVIEW_PACKET_ID` to the printed ID and run `-g "corrects fields"`. Both images use the same packet, page, viewport and revision.

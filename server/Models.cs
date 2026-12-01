@@ -20,6 +20,7 @@ public sealed class Packet
     public Processing? Processing { get; set; }
     public List<Audit> Audit { get; set; } = [];
     public List<Source> Sources { get; set; } = [];
+    public List<PacketAttachment> Attachments { get; set; } = [];
     public string? PromptVersion { get; set; }
     public string? TaxonomyVersion { get; set; }
     public WorkflowSnapshot? Workflow { get; set; }
@@ -37,6 +38,11 @@ public sealed class Page
     public string SourceName { get; set; } = "";
     public int PageNumber { get; set; }
     public string PreviewUrl { get; set; } = "";
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public PageOrigin? Origin { get; set; }
     public string Text { get; set; } = "";
     public string PredictedType { get; set; } = "unknown";
     public double Confidence { get; set; }
@@ -53,7 +59,7 @@ public sealed class Document
     public List<string> ReviewReasons { get; set; } = [];
 }
 
-public sealed class Source
+public abstract class PacketFile
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = "";
@@ -63,11 +69,45 @@ public sealed class Source
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     )]
     public string? ArtifactProvider { get; set; }
-    public int PageCount { get; set; }
     public string? Sha256 { get; set; }
+}
+
+public sealed class PacketAttachment : PacketFile
+{
+    public int Occurrence { get; set; }
+    public long SizeBytes { get; set; }
+}
+
+public sealed class Source : PacketFile
+{
+    public int PageCount { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public SourceOrigin? Origin { get; set; }
     public string? OperationUrl { get; set; }
     public string? OcrJson { get; set; }
 }
+
+public sealed record ArchiveMemberOrigin(int Occurrence, string Path, string Sha256);
+
+public sealed record SourceOrigin(
+    string AttachmentId,
+    int AttachmentOccurrence,
+    string AttachmentName,
+    string AttachmentSha256,
+    ArchiveMemberOrigin? ArchiveMember = null,
+    int? WorksheetOrdinal = null,
+    string? WorksheetName = null,
+    string? Renderer = null
+);
+
+public sealed record PageOrigin(
+    SourceOrigin Source,
+    int? OriginalPageNumber,
+    int? RenderedPageNumber
+);
 
 public sealed record Audit(
     DateTimeOffset At,

@@ -88,6 +88,7 @@ public sealed class QualityPlatformTests
     {
         using var db = new QualityDatabase();
         var before = db.Packet(new(SampleRate: 1));
+        db.Store.Save(before); // Production review always has a stored packet for lineage checks.
         var after = JsonSerializer.Deserialize<Packet>(
             JsonSerializer.Serialize(before, Contract.Json),
             Contract.Json

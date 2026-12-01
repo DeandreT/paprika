@@ -144,13 +144,16 @@ def host(root, app, marker, timeout):
                     and config["classifierConfigured"] is False and request(port, "/api/connectors/") == [],
                     "Expected Simulation with no providers or connectors.")
             catalog = request(port, "/api/workflows")
-            require(not any(p["configured"] for p in catalog["classifierProviders"]),
-                    "A classifier provider is configured.")
+            require(not any(p["configured"] for p in catalog["classifierProviders"] if p["id"] != "local"),
+                     "A classifier provider is configured.")
+            require(not any(r["configured"] for r in catalog.get("pageReaders", [])),
+                    "An optional page reader is configured.")
             choices = [e for e in catalog["entries"] if e["kind"] == "workflow" and e["id"] == marker["workflowId"]
                        and e["version"] == marker["workflowVersion"] and e["status"] == "published"]
             require(len(choices) == 1 and choices[0]["workflow"]["mode"] == "simulation" and
-                    not choices[0]["workflow"].get("capabilities"),
-                    "Select a published Simulation workflow with no optional execution or delivery capabilities.")
+                    not choices[0]["workflow"].get("capabilities") and
+                    choices[0]["workflow"].get("pageReader") is None,
+                    "Select a published Simulation workflow with the default page reader and no optional execution or delivery capabilities.")
             require(proc.poll() is None, "Isolated Paprika stopped.")
             yield port
         finally:

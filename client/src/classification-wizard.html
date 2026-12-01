@@ -31,7 +31,7 @@
         @for (workflow of w.workflows.published(); track workflow.id + '@' + workflow.version) { <option [value]="w.refKey(workflow)">{{ workflow.name }} · v{{ workflow.version }}</option> }
       </select></label>
       <p class="small" data-testid="workflow-upload-status" role="status">{{ w.uploadCheck().text }}</p>
-      <p class="small muted">PDF, PNG, JPG · {{ w.config()?.maxUploadMb ?? 25 }} MB</p>
+      <p class="small muted">PDF, PNG, JPG, ZIP, DOCX, XLSX · {{ w.config()?.maxUploadMb ?? 25 }} MB</p>
       <div class="catalog-actions">
         <button mat-flat-button (click)="w.chooseUpload()" [disabled]="!w.uploadReady() || w.busy() || !!w.pendingUpload()">Upload packet</button>
         <button mat-stroked-button data-testid="demo-button" (click)="w.demo()" [disabled]="!w.workflows.catalog().canUpload || w.busy() || w.loading() || !!w.pendingUpload()">Try demo packet</button>
@@ -70,8 +70,12 @@
                     <button mat-button data-testid="preview-zoom-in" (click)="changeZoom(.25)" [disabled]="zoom() >= 3" aria-label="Zoom in">＋</button>
                   </div>
                 </div>
-                <div class="large-preview" [class.preview-zoomed]="zoom() > 1" [style.--preview-zoom]="zoom()" tabindex="0" aria-label="Document preview; scroll to pan when zoomed"><app-page-preview [url]="page.previewUrl" [name]="page.sourceName" [pageNumber]="page.pageNumber" [width]="zoom() >= 2 ? 1600 : 900" /></div>
-                <a class="source-link" [href]="page.previewUrl" target="_blank" rel="noopener">Open original source ↗</a>
+                 <div class="large-preview" [class.preview-zoomed]="zoom() > 1" [style.--preview-zoom]="zoom()" tabindex="0" aria-label="Document preview; scroll to pan when zoomed"><app-page-preview [url]="page.previewUrl" [name]="page.sourceName" [renderedPdf]="!!page.origin?.source.renderer" [pageNumber]="page.pageNumber" [width]="zoom() >= 2 ? 1600 : 900" /></div>
+                 @if (page.origin) { <p class="small" data-testid="page-origin">{{ w.sourceDescription(page) }}</p> }
+                 <a class="source-link" [href]="page.previewUrl" target="_blank" rel="noopener">{{ page.origin?.source.archiveMember || page.origin?.source.renderer ? 'Open review source ↗' : 'Open original source ↗' }}</a>
+                 @if ((page.origin?.source.archiveMember || page.origin?.source.renderer) && w.originalAttachment(page); as attachment) {
+                   <a class="source-link" [href]="attachment.downloadUrl">Download original attachment</a>
+                 }
               }
             </section>
             <section id="guided-labels" class="guided-document-fields" aria-label="Document labels" data-testid="guided-document">

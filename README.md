@@ -1,6 +1,6 @@
 # paprika
 
-paprika turns a mixed packet of paperwork into reviewed documents. Upload PDFs or images, check the proposed document types and page groups, then export approved PDFs and a manifest that traces them back to their source pages.
+paprika turns a mixed packet of paperwork into reviewed documents. Upload PDFs, images, ZIPs, or supported Office files, check the proposed document types and page groups, then export approved PDFs and a manifest that traces them back to their sources.
 
 ## First run on Windows
 
@@ -10,7 +10,7 @@ Install the **.NET 10 SDK**, **Bun 1.4.5**, and **PowerShell 7**. From the repos
 ./scripts/dev.ps1 -Install
 ```
 
-Open **http://127.0.0.1:4200** after the first build. Choose **Try demo packet** to walk through review and export, or upload a PDF, PNG or JPEG in the default **Simulation** workflow.
+Open **http://127.0.0.1:4200** after the first build. Choose **Try demo packet** to walk through review and export, or upload your own files in the default **Simulation** workflow. See [packet intake](docs/api.md#file-limits-and-retries) for supported files and Office setup.
 
 Simulation runs locally without provider keys. It reads embedded PDF text; scans and images without text need manual review. The demo uses a separate synthetic packet.
 

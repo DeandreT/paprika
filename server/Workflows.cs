@@ -29,7 +29,19 @@ public sealed record WorkflowConfig(
     [property: System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     )]
-        string? ClassifierBindingHash = null
+        string? ClassifierBindingHash = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReader = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReaderModel = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReaderDestinationHash = null
 );
 
 public sealed record CatalogEntry(
@@ -85,6 +97,13 @@ public sealed record WorkflowStats(
 
 public sealed record ClassifierProviderInfo(string Id, string Model, bool Configured);
 
+public sealed record PageReaderInfo(
+    string Id,
+    string? Model,
+    bool Configured,
+    string? Reason = null
+);
+
 public sealed record WorkflowCatalogResponse(
     CatalogEntry[] Entries,
     VersionRef DefaultWorkflow,
@@ -95,6 +114,7 @@ public sealed record WorkflowCatalogResponse(
 )
 {
     public ClassifierProviderInfo[] ClassifierProviders { get; init; } = [];
+    public PageReaderInfo[] PageReaders { get; init; } = [];
     public bool CanUpload { get; init; } = true;
 }
 
@@ -131,7 +151,23 @@ public sealed record WorkflowSnapshot(
     [property: System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     )]
-        string? ClassifierBindingHash = null
+        string? ClassifierBindingHash = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReader = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        TesseractBinding? PageReaderBinding = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReaderModel = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? PageReaderDestinationHash = null
 );
 
 public sealed record WorkflowSelection(
@@ -540,9 +576,16 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     settings,
                     config.ProviderProfile,
                     config.Model,
-                    config.ClassifierBindingHash
+                    config.ClassifierBindingHash,
+                    config.PageReader
                 ),
             };
+        if (config.PageReader is "azure" or "openai" or "claude")
+            settings.RequirePageReader(
+                config.PageReader,
+                config.PageReaderModel,
+                config.PageReaderDestinationHash
+            );
         var release = Get(c, tx, "release", config.Release.Id, config.Release.Version);
         var types = release
             .Release!.Types.Select(reference =>
@@ -560,6 +603,8 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 );
             })
             .ToArray();
+        var capabilities = PlatformPolicies.Freeze(c, tx, config.Capabilities);
+        ValidateTesseractCapabilities(config, capabilities);
         var snapshot = new WorkflowSnapshot(
             entry.Id,
             entry.Name,
@@ -575,10 +620,14 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             config.IdentifierKinds,
             config.RequiredIdentifierKinds,
             types,
-            Capabilities: PlatformPolicies.Freeze(c, tx, config.Capabilities),
+            Capabilities: capabilities,
             ClassifierBindingHash: config.ProviderProfile == "custom"
                 ? config.ClassifierBindingHash
-                : null
+                : null,
+            PageReader: config.PageReader,
+            PageReaderBinding: config.PageReader == TesseractPageReader.Id ? BindTesseract() : null,
+            PageReaderModel: config.PageReaderModel,
+            PageReaderDestinationHash: config.PageReaderDestinationHash
         );
         PlatformPolicies.ValidateTaxonomy(snapshot.Capabilities, types.Select(t => t.Id));
         return WithHash(snapshot with { LegacyRules = UsesOriginalClassification(snapshot) });
@@ -662,6 +711,26 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         ValidateReference(config.Release);
         if (config.Mode is not ("live" or "simulation"))
             throw Invalid("Workflow mode must be live or simulation.");
+        if (
+            config.PageReader
+            is not (null or TesseractPageReader.Id or "azure" or "openai" or "claude")
+        )
+            throw Invalid("Choose a supported page reader, or omit it to use the default reader.");
+        if (
+            config.Mode == "simulation"
+            && config.PageReader is not (null or TesseractPageReader.Id)
+        )
+            throw Invalid(
+                "Simulation requires a local page reader. Select Live mode for a connected reader."
+            );
+        if (config.ProviderProfile is "local" or "jev-image" && config.PageReader is null)
+            throw Invalid("This classifier requires an explicit page reader.");
+        if (config.PageReaderModel is not null)
+        {
+            if (config.PageReader is not ("openai" or "claude"))
+                throw Invalid("This page reader does not accept a model selection.");
+            Text(config.PageReaderModel, "Page reader model", 200, true);
+        }
         Text(config.Model, "Model", 200, true);
         if (
             config.Mode == "simulation"
@@ -688,6 +757,39 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             );
     }
 
+    private static void ValidateTesseractCapabilities(
+        WorkflowConfig workflow,
+        WorkflowCapabilities? capabilities
+    )
+    {
+        if (
+            workflow.PageReader != TesseractPageReader.Id
+            || workflow.Mode == "live" && workflow.ProviderProfile != "local"
+            || capabilities is null
+        )
+            return;
+        if (
+            capabilities.Reference?.Mode == "http"
+            || capabilities.Extraction?.Definition is { } extraction
+                && ExtractionAi.Uses(extraction)
+        )
+            throw Invalid(
+                "Tesseract workflows require local reference and field extraction settings."
+            );
+    }
+
+    private TesseractBinding BindTesseract()
+    {
+        try
+        {
+            return settings.Tesseract.Binding();
+        }
+        catch (TesseractException ex)
+        {
+            throw new WorkflowException(503, ex.Message);
+        }
+    }
+
     private static bool CustomBindingMatches(string? stored, string? current) =>
         current is not null && string.Equals(stored, current, StringComparison.Ordinal);
 
@@ -695,7 +797,8 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         Settings settings,
         string? profile,
         string? model,
-        string? bindingHash
+        string? bindingHash,
+        string? pageReader = null
     )
     {
         if (
@@ -705,7 +808,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             throw Invalid(
                 "The self-hosted classifier binding is unavailable. Select a published workflow version saved for the current configuration."
             );
-        return settings.RequireLiveClassifier(profile, model);
+        return settings.RequireLiveClassifier(profile, model, pageReader);
     }
 
     private CatalogEntry ValidateClassifierBinding(
@@ -728,6 +831,12 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             if (workflow.Model != settings.ClassifierModel(provider))
                 throw Invalid(
                     $"Model must match the approved model for the {provider} classifier."
+                );
+            if (provider == "claude" && !Settings.IsSupportedClaudeModel(workflow.Model))
+                throw Invalid("The Claude classifier requires an approved exact Claude model.");
+            if (provider == "jev-image" && !Settings.IsSupportedJevImageModel(workflow.Model))
+                throw Invalid(
+                    "The Jev image classifier requires an approved exact Jev vision model."
                 );
             string? bindingHash = null;
             if (provider == "custom")
@@ -825,9 +934,45 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 if (entry.Workflow is not { } workflow)
                     throw Invalid("Workflow configuration is required.");
                 ValidateWorkflow(workflow);
+                if (workflow.PageReader is "openai" or "claude" && !copyStoredBinding)
+                {
+                    var approvedModel = settings.PageReaderModel(workflow.PageReader);
+                    if (
+                        string.IsNullOrWhiteSpace(approvedModel)
+                        || workflow.PageReaderModel is not null
+                            && workflow.PageReaderModel != approvedModel
+                    )
+                        throw Invalid(
+                            "The page reader model must match the approved server model."
+                        );
+                    if (
+                        workflow.PageReader == "claude"
+                        && !Settings.IsSupportedClaudeModel(approvedModel)
+                    )
+                        throw Invalid(
+                            "The Claude page reader requires an approved exact Claude model."
+                        );
+                    workflow = workflow with { PageReaderModel = approvedModel };
+                }
+                if (publishing && Settings.HasPageReaderDestination(workflow.PageReader))
+                    settings.RequirePageReaderDestination(
+                        workflow.PageReader!,
+                        workflow.PageReaderDestinationHash
+                    );
+                else if (!copyStoredBinding)
+                    workflow = workflow with
+                    {
+                        PageReaderDestinationHash = Settings.HasPageReaderDestination(
+                            workflow.PageReader
+                        )
+                            ? settings.PageReaderDestinationHash(workflow.PageReader!)
+                            : null,
+                    };
+                entry = entry with { Workflow = workflow };
                 entry = ValidateClassifierBinding(entry, workflow, publishing, copyStoredBinding);
                 var release = Dependency(c, tx, "release", workflow.Release, publishing);
                 var capabilities = PlatformPolicies.Freeze(c, tx, workflow.Capabilities);
+                ValidateTesseractCapabilities(workflow, capabilities);
                 PlatformPolicies.ValidateTaxonomy(
                     capabilities,
                     release.Release!.Types.Select(t => t.Id)
@@ -989,11 +1134,12 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         );
                     })
                     .ToArray();
-                string[] classifierProviders = string.IsNullOrWhiteSpace(
-                    settings.CustomClassifierModel
-                )
-                    ? ["jev", "openai"]
-                    : ["jev", "openai", "custom"];
+                var classifierProviders = new List<string> { "jev", "openai", "claude", "local" };
+                if (!string.IsNullOrWhiteSpace(settings.CustomClassifierModel))
+                    classifierProviders.Add("custom");
+                if (!string.IsNullOrWhiteSpace(settings.JevImageModel))
+                    classifierProviders.Add("jev-image");
+                var tesseract = settings.Tesseract.Availability();
                 return new WorkflowCatalogResponse(
                     entries.Select(ProjectClassifierBinding).ToArray(),
                     Default(c, tx),
@@ -1003,6 +1149,13 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     settings.Model
                 )
                 {
+                    PageReaders =
+                    [
+                        new(TesseractPageReader.Id, null, tesseract.Configured, tesseract.Reason),
+                        new("azure", null, settings.AzureOcrConfigured),
+                        new("openai", settings.OpenAiReadModel, settings.OpenAiConfigured),
+                        new("claude", settings.ClaudeReaderModel, settings.ClaudeReaderConfigured),
+                    ],
                     ClassifierProviders = classifierProviders
                         .Select(id => new ClassifierProviderInfo(
                             id,

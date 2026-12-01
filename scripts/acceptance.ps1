@@ -42,7 +42,7 @@ try {
     $env:PAPRIKA_TEST_URL = 'http://127.0.0.1:5080'
     Push-Location "$root/tests"
     try {
-        if ($TestFiles) { & bun --bun run test @TestFiles } else { & bun --bun run test }
+        if ($TestFiles) { & bun run test @TestFiles } else { & bun run test }
         if ($LASTEXITCODE -ne 0) { throw 'Published application acceptance tests failed.' }
     } finally { Pop-Location }
 } finally {

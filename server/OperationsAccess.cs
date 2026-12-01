@@ -275,6 +275,7 @@ public static class OperationsPlatformRegistration
                                 workflows,
                                 catalog.ClassifierProviders
                             ),
+                            PageReaders = [],
                             LiveModel = "",
                         }
                     );

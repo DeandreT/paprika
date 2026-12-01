@@ -188,6 +188,11 @@ def documents(items, attachments, lineage="originalPages"):
 
 def source_pages(packet, attachments):
     sources = index_by(packet["sources"], "id")
+    for src in sources.values():
+        origin = src.get("origin")
+        require(origin is None or (isinstance(origin, dict) and origin.get("archiveMember") is None
+                                   and origin.get("renderer") is None),
+                "Portable capture v1 supports native file pages only.")
     require(len(sources) == len(attachments), "Wrong number of original sources.")
     coordinates = {}
     for (source_id, src), item in zip(sources.items(), attachments):

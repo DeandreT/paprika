@@ -36,7 +36,7 @@ try {
     }
     if (-not (Test-Path "$root/client/node_modules")) { throw 'Run with -Install on first use.' }
     $api = Start-Child 'dotnet' @('run', '--project', "$root/server/paprika.Api.csproj", '--no-launch-profile', '--urls', 'http://127.0.0.1:5080') $root
-    $ui = Start-Child $bun @('--bun', 'run', 'start', '--host', '127.0.0.1') "$root/client" $true
+    $ui = Start-Child $bun @('run', 'start', '--host', '127.0.0.1') "$root/client" $true
     Write-Host 'paprika: http://127.0.0.1:4200 (allow the first build to finish). Ctrl+C stops both processes.'
     if (-not $NoBrowser) { Start-Process 'http://127.0.0.1:4200' }
     while (-not $api.HasExited -and -not $ui.HasExited) { Start-Sleep -Seconds 1 }

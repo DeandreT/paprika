@@ -33,7 +33,9 @@ public sealed record PacketResponse(
     int RunNumber,
     List<IdentifierCandidate> IdentifierCandidates,
     WorkflowSnapshot Workflow,
-    bool TestRun
+    bool TestRun,
+    PacketAttachmentResponse[] Attachments,
+    PacketReviewSourceResponse[] ReviewSources
 )
 {
     // Extraction runs hash the entire frozen workflow, including its catalog hash.
@@ -56,9 +58,47 @@ public sealed record PacketResponse(
             p.RunNumber,
             p.IdentifierCandidates,
             p.EffectiveWorkflow,
-            p.TestRun
+            p.TestRun,
+            p.Attachments.Select(a => new PacketAttachmentResponse(
+                    a.Id,
+                    a.Occurrence,
+                    a.Name,
+                    a.Extension,
+                    a.Sha256,
+                    a.SizeBytes,
+                    $"/api/packets/{p.Id}/attachments/{a.Id}"
+                ))
+                .ToArray(),
+            p.Sources.Select(s => new PacketReviewSourceResponse(
+                    s.Id,
+                    s.Name,
+                    s.Extension,
+                    s.PageCount,
+                    s.Sha256,
+                    s.Origin
+                ))
+                .ToArray()
         );
 }
+
+public sealed record PacketAttachmentResponse(
+    string Id,
+    int Occurrence,
+    string Name,
+    string Extension,
+    string? Sha256,
+    long SizeBytes,
+    string DownloadUrl
+);
+
+public sealed record PacketReviewSourceResponse(
+    string Id,
+    string Name,
+    string Extension,
+    int PageCount,
+    string? Sha256,
+    SourceOrigin? Origin
+);
 
 public sealed record UploadRequest(
     IFormFile[] Files,

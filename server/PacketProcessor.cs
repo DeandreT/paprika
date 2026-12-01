@@ -8,7 +8,8 @@ public sealed class PacketProcessor(
     Providers providers,
     JobCoordinator jobs,
     PlatformPipeline? platform = null,
-    QualityStore? quality = null
+    QualityStore? quality = null,
+    TesseractPageReader? tesseract = null
 ) : IDisposable
 {
     // Also protect direct calls; durable queues themselves have concurrency one.
@@ -42,7 +43,9 @@ public sealed class PacketProcessor(
             packet.Error = null;
             packet.Processing = new("reading", packet.Processing?.Model);
             store.Save(packet);
-            if (packet.Mode == "live")
+            if (packet.EffectiveWorkflow.PageReader is { } explicitReader)
+                await ReadExplicitAsync(packet, explicitReader, token);
+            else if (packet.Mode == "live")
             {
                 // Stable IDs and OCR artifacts let a restarted job resume without another OCR submission.
                 foreach (var source in packet.Sources)
@@ -64,19 +67,9 @@ public sealed class PacketProcessor(
                     }
                     store.Save(packet);
                 }
-                Page? previous = null;
-                foreach (var page in packet.Pages)
-                {
-                    if (page.ReviewReasons.Count == 0)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        var applied = await providers.ClassifyPage(packet, page, previous, token);
-                        store.Save(packet, applied);
-                    }
-                    previous = page;
-                }
+                await ClassifyPendingAsync(packet, token);
             }
-            if (packet.Mode == "simulation")
+            else if (packet.Mode == "simulation")
                 Simulation.Process(packet, store, token);
             token.ThrowIfCancellationRequested();
             if (platform is not null)
@@ -168,10 +161,126 @@ public sealed class PacketProcessor(
         }
         catch (OperationCanceledException)
             when (token.IsCancellationRequested || store.Get(packet.Id)?.Status == "cancelled") { }
+        catch (Exception ex)
+            when (ex
+                    is TesseractException
+                        or ClaudeStageException
+                        or JevImageStageException
+                        or OpenAiReadException
+                || ex is WorkflowException && packet.EffectiveWorkflow.PageReader is not null
+            )
+        {
+            ct.ThrowIfCancellationRequested();
+            if (token.IsCancellationRequested)
+                return;
+            packet.Status = "failed";
+            packet.Error = ex.Message;
+            packet.Processing = new("failed", packet.Processing?.Model);
+            packet.Audit.Add(
+                new(DateTimeOffset.UtcNow, "page reading or classification failed", packet.Revision)
+            );
+            store.Save(packet);
+        }
         finally
         {
             jobs.End(packet.Id);
             await job.CancelAsync();
+        }
+    }
+
+    private async Task ReadExplicitAsync(Packet packet, string id, CancellationToken ct)
+    {
+        var workflow = packet.EffectiveWorkflow;
+        bool localClassifier = packet.Mode == "simulation" || workflow.ProviderProfile == "local";
+        if (packet.Mode != "live" && id != TesseractPageReader.Id)
+            throw new WorkflowException(400, "Simulation requires a local page reader.");
+        if (id == TesseractPageReader.Id)
+        {
+            using var reader = await (tesseract ?? new(store.Configuration)).OpenAsync(
+                workflow.PageReaderBinding,
+                ct
+            );
+            await Simulation.ReadPagesAsync(
+                packet,
+                store,
+                (source, page, token) => reader.ReadPageAsync(store, packet, source, page, token),
+                localClassifier,
+                ct
+            );
+        }
+        else if (id == "claude" && providers.CanCombineClaudeStages(workflow))
+            await Simulation.ReadPagesAsync(
+                packet,
+                store,
+                null,
+                false,
+                ct,
+                (source, page, previous, token) =>
+                    providers.ClaudeReadAndClassifyPage(packet, source, page, previous, token)
+            );
+        else if (id == "claude")
+            await Simulation.ReadPagesAsync(
+                packet,
+                store,
+                (source, page, token) =>
+                    providers.ClaudeReadPage(
+                        packet,
+                        source,
+                        page,
+                        workflow.PageReaderModel!,
+                        token
+                    ),
+                localClassifier,
+                ct
+            );
+        else if (id is "azure" or "openai")
+        {
+            // Verify the retained destination even if all reads were checkpointed before an
+            // interrupted classifier stage. A changed service is never used on resume.
+            providers.CheckPageReaderDestination(workflow);
+            // Those existing adapters return one validated result set per source.
+            Source? last = null;
+            List<string>? texts = null;
+            await Simulation.ReadPagesAsync(
+                packet,
+                store,
+                async (source, page, token) =>
+                {
+                    if (source != last)
+                    {
+                        texts = await providers.Ocr(packet, source, token);
+                        if (texts.Count != source.PageCount)
+                            throw new WorkflowException(
+                                503,
+                                "The selected page reader did not return the complete source."
+                            );
+                        last = source;
+                    }
+                    return texts![page - 1];
+                },
+                localClassifier,
+                ct
+            );
+        }
+        else
+            throw new WorkflowException(400, "The packet has an unsupported page reader.");
+
+        if (!localClassifier)
+            await ClassifyPendingAsync(packet, ct);
+    }
+
+    private async Task ClassifyPendingAsync(Packet packet, CancellationToken ct)
+    {
+        Page? previous = null;
+        foreach (var page in packet.Pages)
+        {
+            if (page.ReviewReasons.Count == 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                var applied = await providers.ClassifyPage(packet, page, previous, ct);
+                store.Save(packet, applied);
+            }
+            previous = page;
         }
     }
 

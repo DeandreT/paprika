@@ -10,7 +10,8 @@ internal sealed record AppliedPagePrediction(
     string Provider,
     string? Model,
     string? RequestedModel,
-    double? Confidence
+    double? Confidence,
+    string? Operation = null
 );
 
 public sealed record PagePrediction(
@@ -31,7 +32,11 @@ public sealed record PagePrediction(
     bool Synthetic,
     string? ComparisonKey,
     string Provenance,
-    string[] Labels
+    string[] Labels,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        string? Operation = null
 )
 {
     // Attached on read after checking the digest. No second OCR text copy in the receipt.
@@ -144,7 +149,8 @@ public static class PagePredictionEvidence
             synthetic,
             comparison,
             "Validated classifier response",
-            AllowedLabels(workflow)
+            AllowedLabels(workflow),
+            applied.Operation
         );
         using var q = c.CreateCommand();
         q.Transaction = tx;
