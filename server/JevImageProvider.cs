@@ -158,6 +158,7 @@ public sealed partial class Providers
         {
             using var response = await Send(
                 packet,
+                ProviderRoute.TypeSafe,
                 () =>
                 {
                     var request = new HttpRequestMessage(HttpMethod.Post, JevImageEndpoint)

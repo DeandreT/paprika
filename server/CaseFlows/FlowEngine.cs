@@ -275,6 +275,7 @@ public sealed class FlowEngine
                     preparingExtraction
                     && (
                         (ex is OperationCanceledException && ct.IsCancellationRequested)
+                        || ex is ProviderDeferredException
                         || Messaging.SafeFailure(ex) is TransientWorkException
                     );
                 Finish(

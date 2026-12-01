@@ -144,7 +144,11 @@ public sealed class MessagingOperations(Store store, DurableQueue queue, IWolver
         return new("durable-local", queues, summaries.ToArray());
     }
 
-    public async Task<int> Replay(Guid id, CancellationToken ct)
+    public async Task<int> Replay(
+        Guid id,
+        CancellationToken ct,
+        bool acknowledgeUnrepresentableDelay = false
+    )
     {
         var letter = await Letters.DeadLetterEnvelopeByIdAsync(id);
         if (letter is null)
@@ -168,16 +172,25 @@ public sealed class MessagingOperations(Store store, DurableQueue queue, IWolver
                     packet?.Status != "failed"
                     || p.WorkId is null
                     || DurableQueue.Current(c, tx, "packet", p.PacketId) != p.WorkId
+                    || !store.CanReplayProviderWait(c, tx, packet, acknowledgeUnrepresentableDelay)
                 )
                     return 409;
                 packet.Status = "queued";
                 packet.Error = null;
                 packet.Audit.Add(
-                    new(DateTimeOffset.UtcNow, "dead letter replay requested", packet.Revision)
+                    new(
+                        DateTimeOffset.UtcNow,
+                        acknowledgeUnrepresentableDelay
+                            ? "dead letter replay requested; unrepresentable provider delay acknowledged"
+                            : "dead letter replay requested",
+                        packet.Revision
+                    )
                 );
                 Store.Write(c, tx, packet);
                 break;
             case ProcessDelivery d:
+                if (acknowledgeUnrepresentableDelay)
+                    return 409;
                 var delivery = DeliveryStore.Read(c, tx, "WHERE id=$id", ("$id", d.DeliveryId));
                 if (
                     delivery?.Status != "failed"
@@ -197,6 +210,8 @@ public sealed class MessagingOperations(Store store, DurableQueue queue, IWolver
                 );
                 break;
             case ContinuePlatformFlow flow:
+                if (acknowledgeUnrepresentableDelay)
+                    return 409;
                 var approved = Store.Read(c, tx, flow.PacketId);
                 if (
                     approved?.Status != "approved"
@@ -345,18 +360,27 @@ public static class MessagingEndpoints
                 async Task<Results<Ok<ReplayResponse>, NotFound<ApiError>, Conflict<ApiError>>> (
                     string id,
                     MessagingOperations operations,
-                    CancellationToken ct
+                    HttpContext context,
+                    CancellationToken ct,
+                    bool acknowledgeUnrepresentableDelay = false
                 ) =>
                 {
                     if (!Guid.TryParse(id, out var guid))
                         return TypedResults.NotFound(new ApiError("Dead letter not found."));
-                    return await operations.Replay(guid, ct) switch
+                    if (
+                        acknowledgeUnrepresentableDelay
+                        && !OperationsAccess.Identity(context).Administrator
+                    )
+                        return TypedResults.Conflict(
+                            new ApiError("Administrator replay is required.")
+                        );
+                    return await operations.Replay(guid, ct, acknowledgeUnrepresentableDelay) switch
                     {
                         200 => TypedResults.Ok(new ReplayResponse(id, "queued")),
                         404 => TypedResults.NotFound(new ApiError("Dead letter not found.")),
                         _ => TypedResults.Conflict(
                             new ApiError(
-                                "This dead letter is stale, already replayed, or its work is no longer failed."
+                                "This dead letter cannot be replayed. Check the current failure, its retry time, and any required acknowledgement."
                             )
                         ),
                     };
@@ -365,6 +389,9 @@ public static class MessagingEndpoints
             .WithName("ReplayDeadLetter")
             .WithSummary(
                 "Atomically queue one new attempt for a failed current-generation dead letter"
+            )
+            .WithDescription(
+                "A representable provider delay cannot be bypassed. After correcting an unrepresentable provider delay, an administrator can explicitly acknowledge that stored hold with acknowledgeUnrepresentableDelay=true."
             );
         return app;
     }

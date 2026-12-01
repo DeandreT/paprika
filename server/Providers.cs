@@ -71,10 +71,12 @@ public sealed partial class Settings(IConfiguration config)
         provider switch
         {
             "jev" => config["paprika:JevModel"] ?? "jev-latest",
-            "openai" => config["paprika:OpenAiModel"] ?? "gpt-6-luna",
+            "openai" => config["paprika:OpenAiModel"] ?? DefaultOpenAiModel,
             "custom" => CustomClassifierModel,
             "local" => Simulation.Model,
             "claude" => ClaudeClassifierModel,
+            "gemini" => GeminiClassifierModel,
+            GoogleDocumentAiProfile.Id => "",
             "jev-image" => JevImageModel,
             _ => throw new WorkflowException(400, "Unknown classifier provider."),
         };
@@ -83,11 +85,15 @@ public sealed partial class Settings(IConfiguration config)
         provider switch
         {
             "jev" => !string.IsNullOrWhiteSpace(JevKey),
-            "openai" => OpenAiConfigured,
+            "openai" => OpenAiConfigured
+                && PageReaderDestination("openai") is not null
+                && PickerModels("openai", reader: false) is { Length: > 0 },
             "custom" => CustomClassifierBindingHash is not null
                 && !string.IsNullOrWhiteSpace(CustomClassifierKey),
             "local" => true,
             "claude" => ClaudeClassifierConfigured,
+            "gemini" => GeminiClassifierConfigured,
+            GoogleDocumentAiProfile.Id => DocumentAiProfiles.Count > 0,
             "jev-image" => JevImageConfigured,
             _ => false,
         };
@@ -98,7 +104,15 @@ public sealed partial class Settings(IConfiguration config)
             throw new WorkflowException(400, "A classifier model is required.");
         // A self-hosted endpoint may serve any explicitly selected model name.
         // Legacy aliases never infer a custom provider.
-        if (profile is "custom" or "local" or "claude" or "jev-image")
+        if (
+            profile
+            is "custom"
+                or "local"
+                or "claude"
+                or "gemini"
+                or "jev-image"
+                or GoogleDocumentAiProfile.Id
+        )
             return profile;
         string? family =
             model.StartsWith("jev-", StringComparison.OrdinalIgnoreCase) ? "jev"
@@ -145,13 +159,10 @@ public sealed partial class Settings(IConfiguration config)
 
     internal void RequireApprovedClassifierModel(string provider, string? model)
     {
-        if (provider == "claude")
+        if (IsModelPicker(provider))
         {
-            if (!AllowsClaudeClassifierModel(model))
-                throw new WorkflowException(
-                    400,
-                    "The Claude classifier model is not approved for this server. Choose an approved model or restore model access."
-                );
+            if (!AllowsPickerModel(provider, reader: false, model))
+                throw new WorkflowException(400, PinnedModelUnavailable(provider, "classifier"));
             return;
         }
         if (model != ClassifierModel(provider))
@@ -188,17 +199,23 @@ public sealed partial class Settings(IConfiguration config)
 
     public string OpenAiBaseUrl =>
         (config["paprika:OpenAiBaseUrl"] ?? "https://api.openai.com/v1").TrimEnd('/') + "/";
-    public string OpenAiReadModel => config["paprika:OpenAiReadModel"] ?? "gpt-6-luna";
+    public string OpenAiReadModel => config["paprika:OpenAiReadModel"] ?? DefaultOpenAiModel;
     public bool AzureOcrConfigured =>
         Uri.TryCreate(Endpoint, UriKind.Absolute, out var u)
         && u.Scheme == "https"
         && !string.IsNullOrWhiteSpace(AzureKey);
-    public bool OcrConfigured => AzureOcrConfigured || OpenAiConfigured;
+    public bool OcrConfigured =>
+        AzureOcrConfigured
+        || OpenAiConfigured
+            && OpenAiEndpoint is not null
+            && AllowsPickerModel("openai", reader: true, OpenAiReadModel);
     public bool ClassifierConfigured =>
         ClassifierReady("jev")
-        || OpenAiConfigured
+        || ClassifierReady("openai")
         || ClassifierReady("custom")
         || ClaudeClassifierConfigured
+        || GeminiClassifierConfigured
+        || ClassifierReady(GoogleDocumentAiProfile.Id)
         || JevImageConfigured;
 
     internal string? PageReaderModel(string reader) =>
@@ -206,6 +223,7 @@ public sealed partial class Settings(IConfiguration config)
         {
             "openai" => OpenAiReadModel,
             "claude" => ClaudeReaderModel,
+            "gemini" => GeminiReaderModel,
             _ => null,
         };
 
@@ -213,13 +231,18 @@ public sealed partial class Settings(IConfiguration config)
         reader switch
         {
             "azure" => AzureOcrConfigured && PageReaderDestination(reader) is not null,
-            "openai" => OpenAiConfigured && PageReaderDestination(reader) is not null,
+            "openai" => OpenAiConfigured
+                && PageReaderDestination(reader) is not null
+                && PickerModels(reader, reader: true) is { Length: > 0 },
             "claude" => ClaudeReaderConfigured,
+            "gemini" => GeminiReaderConfigured,
             TesseractPageReader.Id => Tesseract.Availability().Configured,
             _ => false,
         };
 
     internal static bool HasPageReaderDestination(string? reader) => reader is "azure" or "openai";
+
+    internal Uri? OpenAiEndpoint => PageReaderDestination("openai");
 
     private Uri? PageReaderDestination(string reader)
     {
@@ -243,6 +266,12 @@ public sealed partial class Settings(IConfiguration config)
             ? PageReaderDestinationHash(reader, destination)
             : null;
 
+    internal bool PageReaderDestinationMatches(string reader, string? binding) =>
+        PageReaderDestinationHash(reader) is { } current && current == binding;
+
+    internal static string PinnedReaderDestinationUnavailable(string reader) =>
+        $"The pinned {reader} page reader destination is unavailable. Restore the approved server destination or save and publish a new workflow version.";
+
     private static string PageReaderDestinationHash(string reader, Uri destination) =>
         Convert.ToHexStringLower(
             SHA256.HashData(
@@ -256,20 +285,14 @@ public sealed partial class Settings(IConfiguration config)
             PageReaderDestination(reader) is not { } destination
             || PageReaderDestinationHash(reader, destination) != binding
         )
-            throw new WorkflowException(
-                503,
-                $"The pinned {reader} page reader destination is unavailable. Restore the approved server destination or save and publish a new workflow version."
-            );
+            throw new WorkflowException(503, PinnedReaderDestinationUnavailable(reader));
         return destination;
     }
 
     internal Uri? RequirePageReader(string reader, string? model, string? destinationHash)
     {
-        if (reader == "claude" ? !AllowsClaudeReaderModel(model) : model != PageReaderModel(reader))
-            throw new WorkflowException(
-                503,
-                $"The pinned {reader} page reader model is unavailable. Restore its configuration or select a new workflow version."
-            );
+        if (IsModelPicker(reader) && !AllowsPickerModel(reader, true, model))
+            throw new WorkflowException(503, PinnedModelUnavailable(reader, "reader"));
         var destination = HasPageReaderDestination(reader)
             ? RequirePageReaderDestination(reader, destinationHash)
             : null;
@@ -296,10 +319,41 @@ public sealed partial class Settings(IConfiguration config)
 
 internal sealed class OpenAiReadException(string message) : Exception(message);
 
+internal sealed class OpenAiDecisionException(string message) : Exception(message);
+
+internal sealed class WorkflowBindingException(string message) : Exception(message);
+
 public sealed partial class Providers(Settings settings, Store store, IHttpClientFactory factory)
 {
     public const string PromptVersion = "paperwork-poc-1";
     private HttpClient Client => factory.CreateClient("providers");
+
+    internal void CheckWorkflowPins(Packet packet)
+    {
+        var workflow = packet.EffectiveWorkflow;
+        if (workflow.Mode != "live")
+            return;
+        var (classifier, model) = settings.ClassifierBinding(packet);
+        try
+        {
+            classifier = settings.ResolveClassifierProvider(classifier, model);
+        }
+        catch (WorkflowException ex)
+        {
+            throw new WorkflowBindingException(ex.Message);
+        }
+        if (
+            settings.UnavailablePickerBinding(
+                workflow.PageReader,
+                workflow.PageReaderModel,
+                workflow.PageReaderDestinationHash,
+                classifier,
+                model
+            ) is
+            { } error
+        )
+            throw new WorkflowBindingException(error);
+    }
 
     internal void CheckPageReaderDestination(WorkflowSnapshot workflow)
     {
@@ -310,21 +364,9 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             );
     }
 
-    private static TimeSpan Delay(HttpResponseMessage response)
-    {
-        var retry = response.Headers.RetryAfter;
-        double seconds = retry?.Delta?.TotalSeconds
-            ?? (retry?.Date - DateTimeOffset.UtcNow)?.TotalSeconds
-            ?? 2;
-        if (seconds > 60)
-            throw new InvalidOperationException(
-                "Provider requested an extended wait. Retry later."
-            );
-        return TimeSpan.FromSeconds(Math.Max(seconds, 2));
-    }
-
     private async Task<HttpResponseMessage> Send(
         Packet packet,
+        ProviderRoute route,
         Func<HttpRequestMessage> create,
         CancellationToken ct,
         HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead,
@@ -332,31 +374,43 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
     )
     {
         EnsureActive(packet, ct);
+        store.RequireProviderReady(packet.Id);
         using var req = create();
-        var response = await (client ?? Client).SendAsync(req, completion, ct);
-        if (
-            (
-                response.StatusCode == HttpStatusCode.TooManyRequests
-                || (int)response.StatusCode >= 500
-            )
-        )
+        using var ownedClient = client is null ? Client : null;
+        var transport = client ?? ownedClient!;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(transport.Timeout);
+        var response = await transport.SendAsync(
+            req,
+            HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token
+        );
+        try
         {
-            var status = response.StatusCode;
-            response.Dispose();
-            throw new HttpRequestException("Provider is temporarily unavailable.", null, status);
+            if (!response.IsSuccessStatusCode)
+            {
+                var failure = await ProviderRetry.ReadFailure(
+                    response,
+                    route,
+                    store.Clock.GetUtcNow(),
+                    ct
+                );
+                if (failure.Wait.IsActive(store.Clock.GetUtcNow()))
+                    store.SaveProviderWait(packet.Id, failure.Wait);
+                ct.ThrowIfCancellationRequested();
+                if (failure.Retryable || failure.Quota)
+                    throw failure;
+                throw new InvalidOperationException(failure.Message);
+            }
+            if (completion == HttpCompletionOption.ResponseContentRead)
+                await response.Content.LoadIntoBufferAsync(deadline.Token);
+            return response;
         }
-        if (!response.IsSuccessStatusCode)
+        catch
         {
-            var authenticationFailure =
-                response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
             response.Dispose();
-            throw new InvalidOperationException(
-                authenticationFailure
-                    ? "Provider rejected credentials or access. Check the configured key and permissions before retrying."
-                    : "Provider request failed. Check configuration and quota, then retry."
-            );
+            throw;
         }
-        return response;
     }
 
     private Uri Operation(string url, Uri? destination)
@@ -385,7 +439,12 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         return uri;
     }
 
-    public async Task<List<string>> Ocr(Packet packet, Source source, CancellationToken ct)
+    public async Task<List<string>> Ocr(
+        Packet packet,
+        Source source,
+        CancellationToken ct,
+        bool deferAzurePolls = false
+    )
     {
         EnsureActive(packet, ct);
         var workflow = packet.EffectiveWorkflow;
@@ -415,6 +474,7 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             {
                 using var response = await Send(
                     packet,
+                    ProviderRoute.AzureSubmit,
                     () =>
                     {
                         var request = new HttpRequestMessage(
@@ -437,29 +497,41 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                 )
                     throw new InvalidOperationException("OCR did not return an operation.");
                 source.OperationUrl = Operation(values.Single(), destination).AbsoluteUri;
-                store.Save(packet);
-                await Task.Delay(Delay(response), ct);
+                CheckpointAzurePoll(packet, source, response);
             }
-            for (int poll = 0; poll < 120; poll++)
+            while (source.OcrJson is null)
             {
                 EnsureActive(packet, ct);
+                if (source.AzurePendingPolls >= 120)
+                {
+                    source.AzurePendingPolls = 0;
+                    store.Save(packet);
+                    throw new InvalidOperationException(
+                        "OCR polling limit reached. Retry resumes the saved operation."
+                    );
+                }
+                var wait = source.AzurePollWait;
+                if (wait.RecoveryRequired)
+                    throw new ProviderDeferredException(wait);
+                if (wait.NotBefore is { } due && due > store.Clock.GetUtcNow())
+                {
+                    if (deferAzurePolls || due - store.Clock.GetUtcNow() > TimeSpan.FromSeconds(60))
+                        throw new ProviderDeferredException(wait);
+                    // Standalone callers have no queue to release. Normal packet work defers above.
+                    var delay = due - store.Clock.GetUtcNow();
+                    if (delay > TimeSpan.Zero)
+                        await Task.Delay(delay, store.Clock, ct);
+                }
                 var uri = Operation(source.OperationUrl, destination);
-                using var response = await Send(
-                    packet,
-                    () =>
-                    {
-                        var r = new HttpRequestMessage(HttpMethod.Get, uri);
-                        r.Headers.Add("Ocp-Apim-Subscription-Key", settings.AzureKey);
-                        return r;
-                    },
-                    ct
-                );
+                using var response = await PollAzure(packet, source, uri, ct);
                 var raw = await response.Content.ReadAsStringAsync(ct);
                 using var json = JsonDocument.Parse(raw);
                 string? status = json.RootElement.GetProperty("status").GetString();
                 if (status == "succeeded")
                 {
                     source.OcrJson = raw;
+                    source.SetAzurePollWait(default);
+                    source.AzurePendingPolls = 0;
                     store.Save(packet);
                     break;
                 }
@@ -467,6 +539,8 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                 {
                     store.Artifact(packet.Id, "ocr-failure-" + source.Id, raw);
                     source.OperationUrl = null;
+                    source.SetAzurePollWait(default);
+                    source.AzurePendingPolls = 0;
                     store.Save(packet);
                     throw new InvalidOperationException("OCR processing failed.");
                 }
@@ -474,12 +548,9 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                     throw new InvalidOperationException(
                         "OCR returned an unsupported operation status."
                     );
-                await Task.Delay(Delay(response), ct);
+                source.AzurePendingPolls++;
+                CheckpointAzurePoll(packet, source, response);
             }
-            if (source.OcrJson is null)
-                throw new InvalidOperationException(
-                    "OCR polling limit reached. Retry resumes the saved operation."
-                );
         }
         using var result = JsonDocument.Parse(source.OcrJson);
         var analyze = result.RootElement.GetProperty("analyzeResult");
@@ -530,6 +601,59 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             .ToList();
     }
 
+    private async Task<HttpResponseMessage> PollAzure(
+        Packet packet,
+        Source source,
+        Uri uri,
+        CancellationToken ct
+    )
+    {
+        // Persist before dispatch so a lost response or process restart cannot reset the floor.
+        CheckpointAzurePoll(packet, source);
+        try
+        {
+            return await Send(
+                packet,
+                ProviderRoute.AzurePoll,
+                () =>
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                    request.Headers.Add("Ocp-Apim-Subscription-Key", settings.AzureKey);
+                    return request;
+                },
+                ct
+            );
+        }
+        catch (Exception ex)
+            when (ex
+                    is HttpRequestException
+                        or IOException
+                        or OperationCanceledException
+                        or InvalidOperationException
+            )
+        {
+            // If dispatch or response delivery took time, keep the next GET beyond the floor.
+            CheckpointAzurePoll(packet, source);
+            throw;
+        }
+    }
+
+    private void CheckpointAzurePoll(
+        Packet packet,
+        Source source,
+        HttpResponseMessage? response = null
+    )
+    {
+        var now = store.Clock.GetUtcNow();
+        var wait = source.AzurePollWait.Merge(new(now + ProviderRetry.PollFloor));
+        if (response is not null)
+            wait = wait.Merge(
+                ProviderRetry.ReadHint(response.Headers, ProviderRoute.AzurePoll, now)
+            );
+        source.SetAzurePollWait(wait);
+        store.Save(packet);
+    }
+
     public Task Classify(Packet packet, Page page, Page? previous, CancellationToken ct) =>
         ClassifyPage(packet, page, previous, ct);
 
@@ -561,6 +685,10 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             throw new InvalidOperationException(
                 "Local keyword classification does not use a provider client."
             );
+        if (provider == GoogleDocumentAiProfile.Id)
+            throw new InvalidOperationException(
+                "Google Document AI classifies normalized sources."
+            );
         if (packet.Workflow is null && packet.Mode == "live")
         {
             // Checkpoint once, before any outbound request. A failed/resumed pre-workflow
@@ -579,7 +707,9 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             throw new JevImageStageException(
                 "The Jev image classifier requires an approved model and credential."
             );
-        if (provider != "claude")
+        if (provider == "openai")
+            settings.RequireApprovedClassifierModel(provider, requestedModel);
+        if (provider is not ("claude" or "gemini"))
             settings.RequireClassifierKey(provider);
         var criteria = ClassifierCriteria(workflow);
         var payload = new
@@ -631,6 +761,16 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                     requestedModel,
                     ct
                 )
+            : provider == "gemini"
+                ? await GeminiClassify(
+                    packet,
+                    page,
+                    previous,
+                    workflow,
+                    criteria,
+                    requestedModel,
+                    ct
+                )
             : provider == "openai"
                 ? await OpenAiClassify(
                     packet,
@@ -643,7 +783,7 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                     ct
                 )
             : await JevClassify(packet, page, payload, workflow, requestedModel, promptVersion, ct);
-        return ApplyClassification(
+        var applied = ApplyClassification(
             packet,
             page,
             previous,
@@ -653,6 +793,12 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             promptVersion,
             prediction
         );
+        return provider == "openai" && criteria.Count == 1
+            ? applied with
+            {
+                Operation = "openai-boundary-only",
+            }
+            : applied;
     }
 
     private static Dictionary<string, string> ClassifierCriteria(WorkflowSnapshot workflow) =>
@@ -703,7 +849,7 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         page.ReviewReasons = ["Manual approval required; model scores are not calibrated."];
         if (choice == "unknown")
             page.ReviewReasons.Add("Uncertain document type.");
-        if (provider == "claude" && confidence is null)
+        if (provider is "claude" or "gemini" && confidence is null)
             page.ReviewReasons.Add(
                 "The classifier does not provide a calibrated confidence score."
             );
@@ -727,6 +873,7 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
     {
         using var response = await Send(
             packet,
+            ProviderRoute.TypeSafe,
             () =>
             {
                 var r = new HttpRequestMessage(
@@ -815,6 +962,8 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         )
             return JsonSerializer.Deserialize<OpenAiPages>(saved, Contract.Json)!.OpenAi;
         string readerModel = model ?? settings.OpenAiReadModel;
+        if (!settings.AllowsPickerModel("openai", reader: true, readerModel))
+            throw new OpenAiReadException(Settings.PinnedModelUnavailable("openai", "reader"));
         var texts = new List<string>();
         var usage = new List<JsonElement>();
         var pdf =
@@ -839,6 +988,10 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                 using var bitmap = PreprocessingPdfRaster.Load(store, packet, source, number);
                 using var image = SkiaSharp.SKImage.FromBitmap(bitmap);
                 using var encoded = image.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 85);
+                if (encoded is null || encoded.Size is <= 0 or > 7 * 1024 * 1024)
+                    throw new OpenAiReadException(
+                        "The page exceeds the OpenAI reader image limit."
+                    );
                 using var response = await OpenAi(
                     packet,
                     "responses",
@@ -846,6 +999,7 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                     {
                         model = readerModel,
                         store = false,
+                        max_output_tokens = 4096,
                         input = new object[]
                         {
                             new
@@ -931,8 +1085,10 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         foreach (var item in output.EnumerateArray())
         {
             var type = String(item, "type") ?? throw InvalidOpenAiTranscription();
+            if (type == "reasoning")
+                continue;
             if (type != "message")
-                continue; // A reasoning item is not a transcription.
+                throw InvalidOpenAiTranscription();
             if (
                 (item.TryGetProperty("status", out _) && String(item, "status") != "completed")
                 || !item.TryGetProperty("content", out var content)
@@ -976,6 +1132,45 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         CancellationToken ct
     )
     {
+        var previousText = previous?.SourceId == page.SourceId ? previous.Text : "";
+        if (
+            page.Text.Length > WorkflowAssembly.MaxRuleText
+            || previousText.Length > WorkflowAssembly.MaxRuleText
+        )
+            throw new OpenAiDecisionException(
+                "Page text exceeds the OpenAI classifier input limit."
+            );
+        var questions = new List<object>();
+        // Decisions requires at least two choices. In an Unknown-only release
+        // the taxonomy decides the type; the provider can still assess the boundary.
+        bool assessType = criteria.Count > 1;
+        if (assessType)
+            questions.Add(
+                new
+                {
+                    type = "choice",
+                    name = "documentType",
+                    instructions = (
+                        "Which kind of logistics paperwork is the current page, by its visible evidence? Choose unknown when ambiguous. "
+                        + workflow.Instructions
+                    ).Trim(),
+                    choices = criteria
+                        .Select(c => new
+                        {
+                            value = c.Key,
+                            description = c.Value.Replace('\n', ' '),
+                        })
+                        .ToArray(),
+                }
+            );
+        questions.Add(
+            new
+            {
+                type = "predicate",
+                name = "startsDocument",
+                instructions = "Does the current page start a NEW document rather than continue the previous page? The same type alone is not evidence; consider headings, page numbers, references and continuations. A first page starts a document.",
+            }
+        );
         var body = new
         {
             model = requestedModel,
@@ -994,89 +1189,113 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                         new
                         {
                             type = "input_json",
-                            data = new
-                            {
-                                previousPage = previous?.SourceId == page.SourceId
-                                    ? previous.Text
-                                    : "",
-                                currentPage = page.Text,
-                            },
+                            data = new { previousPage = previousText, currentPage = page.Text },
                         },
                     },
                 },
             },
-            questions = new object[]
-            {
-                new
-                {
-                    type = "choice",
-                    name = "documentType",
-                    instructions = (
-                        "Which kind of logistics paperwork is the current page, by its visible evidence? Choose unknown when ambiguous. "
-                        + workflow.Instructions
-                    ).Trim(),
-                    choices = criteria
-                        .Select(c => new
-                        {
-                            value = c.Key,
-                            description = c.Value.Replace('\n', ' '),
-                        })
-                        .ToArray(),
-                },
-                new
-                {
-                    type = "predicate",
-                    name = "startsDocument",
-                    instructions = "Does the current page start a NEW document rather than continue the previous page? The same type alone is not evidence; consider headings, page numbers, references and continuations. A first page starts a document.",
-                },
-            },
+            questions,
         };
-        using var response = await OpenAi(packet, "decisions", body, ct);
-        var root = response.RootElement;
-        store.Artifact(
-            packet.Id,
-            "classification-" + page.Id,
-            JsonSerializer.Serialize(
-                new
-                {
-                    promptVersion,
-                    requestedModel,
-                    provider = "openai",
-                    api = "openai-decisions",
-                    workflow = new
-                    {
-                        workflow.Id,
-                        workflow.Version,
-                        workflow.ReleaseId,
-                        workflow.ReleaseVersion,
-                        workflow.Hash,
-                    },
-                    response = root,
-                },
-                Contract.Json
+        try
+        {
+            using var response = await OpenAi(
+                packet,
+                "decisions",
+                body,
+                ct,
+                rejectDuplicateProperties: true
+            );
+            var root = response.RootElement;
+            if (
+                root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("answers", out var answers)
+                || answers.ValueKind != JsonValueKind.Array
+                || answers.GetArrayLength() != questions.Count
             )
-        );
-        JsonElement Answer(string name) =>
-            root.GetProperty("answers")
-                .EnumerateArray()
-                .Single(a => a.GetProperty("name").GetString() == name);
-        var type = Answer("documentType");
-        var boundary = Answer("startsDocument");
-        if (
-            type.GetProperty("type").GetString() != "choice"
-            || type.GetProperty("choice").GetString() is not { } choice
-            || !workflow.Types.Any(t => t.Id == choice)
-        )
-            throw new InvalidOperationException("Classifier returned an unsupported type.");
-        double? confidence = type.TryGetProperty("confidence", out var c) ? Probability(c) : null;
-        var start = boundary.TryGetProperty("probability", out var p) ? Probability(p) : 0.5;
-        return (
-            choice,
-            confidence,
-            start,
-            root.TryGetProperty("model", out var model) ? model.GetString() : null
-        );
+                throw InvalidOpenAiDecision();
+            var choice = "unknown";
+            double? confidence = null;
+            if (assessType)
+            {
+                var type = OpenAiAnswer(answers[0], "documentType", "choice");
+                choice = type.GetProperty("choice").GetString() ?? throw InvalidOpenAiDecision();
+                if (!criteria.ContainsKey(choice))
+                    throw InvalidOpenAiDecision();
+                if (type.TryGetProperty("confidence", out var value))
+                    confidence = OpenAiDecisionProbability(value);
+            }
+            var boundary = OpenAiAnswer(
+                answers[questions.Count - 1],
+                "startsDocument",
+                "predicate"
+            );
+            var start = OpenAiDecisionProbability(boundary.GetProperty("probability"));
+            store.Artifact(
+                packet.Id,
+                "classification-" + page.Id,
+                JsonSerializer.Serialize(
+                    new
+                    {
+                        promptVersion,
+                        requestedModel,
+                        provider = "openai",
+                        api = "openai-decisions",
+                        assessedType = assessType,
+                        workflow = new
+                        {
+                            workflow.Id,
+                            workflow.Version,
+                            workflow.ReleaseId,
+                            workflow.ReleaseVersion,
+                            workflow.Hash,
+                        },
+                        response = root,
+                    },
+                    Contract.Json
+                )
+            );
+            return (
+                choice,
+                confidence,
+                start,
+                root.TryGetProperty("model", out var model) ? model.GetString() : null
+            );
+        }
+        catch (Exception ex)
+            when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            throw InvalidOpenAiDecision();
+        }
     }
+
+    private static JsonElement OpenAiAnswer(JsonElement answer, string name, string type)
+    {
+        if (
+            answer.ValueKind != JsonValueKind.Object
+            || answer.GetProperty("name").GetString() != name
+        )
+            throw InvalidOpenAiDecision();
+        var actual = answer.GetProperty("type").GetString();
+        if (actual == "refusal")
+            throw new OpenAiDecisionException(
+                name == "startsDocument"
+                    ? "OpenAI refused to assess the page boundary. No boundary was recorded."
+                    : "OpenAI refused to classify the page. No type was recorded."
+            );
+        return actual == type ? answer : throw InvalidOpenAiDecision();
+    }
+
+    private static double OpenAiDecisionProbability(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Number
+        && value.TryGetDouble(out double probability)
+        && probability is >= 0 and <= 1
+            ? probability
+            : throw InvalidOpenAiDecision();
+
+    private static OpenAiDecisionException InvalidOpenAiDecision() =>
+        new(
+            "OpenAI returned an invalid classification or page boundary. No prediction was recorded."
+        );
 
     private sealed record OpenAiPages(List<string> OpenAi);
 
@@ -1089,14 +1308,18 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
         bool rejectDuplicateProperties = false
     )
     {
+        var approvedDestination = destination
+            ?? settings.OpenAiEndpoint
+            ?? throw new OpenAiReadException(
+                "The configured OpenAI API destination is unavailable."
+            );
         using var response = await Send(
             packet,
+            ProviderRoute.OpenAi,
             () =>
             {
-                var baseUrl = destination is null
-                    ? settings.OpenAiBaseUrl
-                    : destination.AbsoluteUri.TrimEnd('/') + "/";
-                var r = new HttpRequestMessage(HttpMethod.Post, baseUrl + endpoint);
+                var url = approvedDestination.AbsoluteUri.TrimEnd('/') + "/" + endpoint;
+                var r = new HttpRequestMessage(HttpMethod.Post, url);
                 r.Headers.Authorization = new AuthenticationHeaderValue(
                     "Bearer",
                     settings.OpenAiKey
@@ -1108,10 +1331,21 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
                 );
                 return r;
             },
-            ct
+            ct,
+            HttpCompletionOption.ResponseHeadersRead
         );
+        const int maxResponseBytes = 512 * 1024;
+        if (response.Content.Headers.ContentLength > maxResponseBytes)
+            throw new InvalidOperationException("OpenAI returned a response above the size limit.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(90));
+        await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+        var buffer = new byte[maxResponseBytes + 1];
+        var length = await stream.ReadAtLeastAsync(buffer, buffer.Length, false, deadline.Token);
+        if (length > maxResponseBytes)
+            throw new InvalidOperationException("OpenAI returned a response above the size limit.");
         return JsonDocument.Parse(
-            await response.Content.ReadAsStringAsync(ct),
+            buffer.AsMemory(0, length),
             new JsonDocumentOptions { AllowDuplicateProperties = !rejectDuplicateProperties }
         );
     }

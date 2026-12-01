@@ -79,6 +79,23 @@ public sealed class OpenApiTests
                 }
             }
             var schemas = root.GetProperty("components").GetProperty("schemas");
+            var catalogEdit = schemas.GetProperty("EditCatalogRequest").GetProperty("properties");
+            Assert.Equal(
+                "boolean",
+                catalogEdit.GetProperty("rebindPageReader").GetProperty("type").GetString()
+            );
+            Assert.False(
+                schemas
+                    .GetProperty("CatalogEntry")
+                    .GetProperty("properties")
+                    .TryGetProperty("rebindPageReader", out _)
+            );
+            Assert.True(
+                schemas
+                    .GetProperty("ClassifierProviderInfo")
+                    .GetProperty("properties")
+                    .TryGetProperty("modelLabels", out _)
+            );
             foreach (var providerName in new[] { "ClassifierProviderInfo", "PageReaderInfo" })
             {
                 var provider = schemas.GetProperty(providerName);

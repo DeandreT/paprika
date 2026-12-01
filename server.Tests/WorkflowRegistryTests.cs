@@ -563,23 +563,23 @@ public sealed class WorkflowRegistryTests
     public void LiveCatalogValidatesEachProviderModelAndQueuesOnlyWithSelectedCredentials()
     {
         using var db = new Database();
-        db.Configuration["paprika:OpenAiModel"] = "gpt-approved";
+        db.Configuration["paprika:OpenAiModel"] = "gpt-6-luna";
         db.Configuration["paprika:JevApiKey"] = "jev-test-key";
         var catalog = db.Registry.Catalog();
         Assert.Equal(
-            new[]
-            {
-                new ClassifierProviderInfo("jev", "approved-model", true),
-                new ClassifierProviderInfo("openai", "gpt-approved", false),
-            },
-            catalog.ClassifierProviders.Where(p => p.Id is "jev" or "openai")
+            new ClassifierProviderInfo("jev", "approved-model", true),
+            Assert.Single(catalog.ClassifierProviders, row => row.Id == "jev")
         );
+        var openAiRow = Assert.Single(catalog.ClassifierProviders, row => row.Id == "openai");
+        Assert.Equal("gpt-6-luna", openAiRow.Model);
+        Assert.False(openAiRow.Configured);
+        Assert.Equal("gpt-6-luna", Assert.Single(openAiRow.Models!));
         Assert.Equal("approved-model", catalog.LiveModel);
         Assert.Contains("default", catalog.ProviderProfiles);
         var live = db.Entry("workflow", "general-logistics").Workflow! with
         {
             Mode = "live",
-            Model = "gpt-approved",
+            Model = "gpt-6-luna",
         };
         CatalogEntry Create(string provider, string model) =>
             db.Registry.Create(
@@ -595,15 +595,15 @@ public sealed class WorkflowRegistryTests
                     }
                 )
             );
-        Error(400, () => Create("jev", "gpt-approved"));
+        Error(400, () => Create("jev", "gpt-6-luna"));
         Error(400, () => Create("openai", "approved-model"));
         Error(400, () => Create("unsupported", "approved-model"));
-        var openai = Create("default", "gpt-approved");
+        var openai = Create("default", "gpt-6-luna");
         var jev = Create("jev", "approved-model");
         Assert.Equal("openai", openai.Workflow!.ProviderProfile);
         db.Configuration["paprika:OpenAiModel"] = "different";
         Error(400, () => db.Registry.Publish("workflow", openai.Id, 1, 1));
-        db.Configuration["paprika:OpenAiModel"] = "gpt-approved";
+        db.Configuration["paprika:OpenAiModel"] = "gpt-6-luna";
         db.Registry.Publish("workflow", openai.Id, 1, 1);
         db.Registry.Publish("workflow", jev.Id, 1, 1);
         Assert.Contains(
@@ -622,7 +622,7 @@ public sealed class WorkflowRegistryTests
         Assert.Equal(jevHash, db.Resolve(new(jev.Id, 1)).Hash);
         var accepted = db.Store.Accept(new Packet(), null, new(openai.Id, 1));
         Assert.Equal("openai", accepted.Packet!.Workflow!.ProviderProfile);
-        Assert.Equal("gpt-approved", accepted.Packet.Workflow.Model);
+        Assert.Equal("gpt-6-luna", accepted.Packet.Workflow.Model);
     }
 
     [Theory]
@@ -634,12 +634,12 @@ public sealed class WorkflowRegistryTests
     {
         using var db = new Database("live");
         db.Configuration["paprika:OpenAiApiKey"] = "openai-test-key";
-        db.Configuration["paprika:OpenAiModel"] = "gpt-approved";
+        db.Configuration["paprika:OpenAiModel"] = "gpt-6-luna";
         using var c = new SqliteConnection(db.Store.ConnectionString);
         c.Open();
         using var q = c.CreateCommand();
         q.CommandText = """
-            UPDATE workflow_catalog SET json=json_set(json,'$.workflow.providerProfile',$profile,'$.workflow.model','gpt-approved')
+            UPDATE workflow_catalog SET json=json_set(json,'$.workflow.providerProfile',$profile,'$.workflow.model','gpt-6-luna')
             WHERE kind='workflow' AND id='general-logistics' AND version=1
             """;
         q.Parameters.AddWithValue("$profile", (object?)profile ?? DBNull.Value);
@@ -663,14 +663,14 @@ public sealed class WorkflowRegistryTests
             "openai",
             db.Registry.Publish(next.Kind, next.Id, 2, 1).Workflow!.ProviderProfile
         );
-        db.Configuration["paprika:JevModel"] = "gpt-approved";
+        db.Configuration["paprika:JevModel"] = "gpt-6-luna";
         Assert.Null(db.Entry(old.Kind, old.Id).ResolvedClassifierProvider);
         Error(400, () => db.Resolve());
         Assert.Equal("openai", db.Resolve(new(next.Id, 2)).ProviderProfile);
         var repair = db.Registry.Clone(old.Kind, old.Id, 1, 1, "Repair ambiguous workflow");
         Assert.True(repair.ClassifierBindingNeedsRepair);
         Assert.Equal(profile, repair.Workflow!.ProviderProfile);
-        Assert.Equal("gpt-approved", repair.Workflow.Model);
+        Assert.Equal("gpt-6-luna", repair.Workflow.Model);
         // Even if the ambiguity disappears, the copied draft needs an explicit choice.
         db.Configuration["paprika:JevModel"] = "approved-model";
         Error(400, () => db.Registry.Publish(repair.Kind, repair.Id, 1, 1));
@@ -698,6 +698,47 @@ public sealed class WorkflowRegistryTests
         db.Registry.Publish(repaired.Kind, repaired.Id, 1, repaired.Revision);
         Assert.Equal("openai", db.Resolve(new(repaired.Id, 1)).ProviderProfile);
         Assert.Equal(original, q.ExecuteScalar());
+    }
+
+    [Fact]
+    public void EditingLegacyAutomaticClassifierKeepsStoredAliasUntilExplicitChoiceOrPublication()
+    {
+        using var db = new Database("live");
+        var original = db.Entry("workflow", "general-logistics");
+        var draft = db.Registry.NewVersion(original.Kind, original.Id, 1, original.Revision);
+        using var c = new SqliteConnection(db.Store.ConnectionString);
+        c.Open();
+        using var q = c.CreateCommand();
+        q.CommandText = """
+            UPDATE workflow_catalog SET json=json_set(json,'$.workflow.providerProfile',NULL,'$.workflow.model','gpt-6-luna')
+            WHERE kind='workflow' AND id='general-logistics' AND version=2
+            """;
+        Assert.Equal(1, q.ExecuteNonQuery());
+        draft = db.Registry.Catalog().Entries.Single(row => row.Id == draft.Id && row.Version == 2);
+        Assert.Equal("openai", draft.ResolvedClassifierProvider);
+        var saved = db.Registry.Edit(
+            draft.Kind,
+            draft.Id,
+            draft.Version,
+            draft with
+            {
+                Description = "Updated description",
+            }
+        );
+        Assert.Null(saved.Workflow!.ProviderProfile);
+        saved = db.Registry.Catalog().Entries.Single(row => row.Id == draft.Id && row.Version == 2);
+        Assert.Equal("openai", saved.ResolvedClassifierProvider);
+        Assert.Null(saved.Workflow!.ProviderProfile);
+        var explicitDraft = db.Registry.Edit(
+            saved.Kind,
+            saved.Id,
+            saved.Version,
+            saved with
+            {
+                Workflow = saved.Workflow with { ProviderProfile = "openai" },
+            }
+        );
+        Assert.Equal("openai", explicitDraft.Workflow!.ProviderProfile);
     }
 
     [Fact]

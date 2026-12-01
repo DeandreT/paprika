@@ -106,6 +106,11 @@ public sealed record ClassifierProviderInfo(string Id, string Model, bool Config
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     )]
     public string[]? Models { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public Dictionary<string, string>? ModelLabels { get; init; }
 }
 
 public sealed record PageReaderInfo(
@@ -411,7 +416,13 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         );
     }
 
-    public CatalogEntry Edit(string kind, string id, int version, CatalogEntry entry)
+    public CatalogEntry Edit(
+        string kind,
+        string id,
+        int version,
+        CatalogEntry entry,
+        bool rebindPageReader = false
+    )
     {
         if (entry is null)
             throw Invalid("A catalog definition is required.");
@@ -429,6 +440,46 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     || entry.Status != "draft"
                 )
                     throw Invalid("The body must match the draft identity, version and status.");
+                var requestedProfile = entry.Workflow?.ProviderProfile;
+                if (rebindPageReader && entry.Workflow?.PageReader != "openai")
+                    throw Invalid(
+                        "Choose an OpenAI page reader before applying its current destination."
+                    );
+                if (entry.Workflow is { PageReader: "openai" } nextReader)
+                {
+                    var destinationHash = settings.PageReaderDestinationHash("openai");
+                    if (current.Workflow is { PageReader: "openai" } storedReader)
+                    {
+                        // Omitting a saved pin cannot silently choose today's default or destination.
+                        nextReader = nextReader with
+                        {
+                            PageReaderModel = nextReader.PageReaderModel
+                                ?? storedReader.PageReaderModel,
+                        };
+                        if (
+                            nextReader.PageReaderModel == storedReader.PageReaderModel
+                            && !rebindPageReader
+                        )
+                        {
+                            if (
+                                destinationHash is null
+                                || destinationHash != storedReader.PageReaderDestinationHash
+                            )
+                                throw Invalid(
+                                    "The pinned OpenAI page reader destination is unavailable. Explicitly use the current reader configuration or choose another reader or model."
+                                );
+                            destinationHash = storedReader.PageReaderDestinationHash;
+                        }
+                    }
+                    if (destinationHash is null)
+                        throw Invalid(
+                            "The configured OpenAI page reader destination is unavailable."
+                        );
+                    entry = entry with
+                    {
+                        Workflow = nextReader with { PageReaderDestinationHash = destinationHash },
+                    };
+                }
                 if (
                     current.ClassifierBindingNeedsRepair
                     && entry.Workflow is { Mode: "live" } repair
@@ -441,21 +492,22 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         "Choose an explicit classifier provider and its approved model to repair this draft."
                     );
                 if (
-                    entry.Workflow is { PageReader: "claude", PageReaderModel: null }
-                    && current.Workflow is { PageReader: "claude", PageReaderModel: { } readerPin }
-                    && !settings.AllowsClaudeReaderModel(readerPin)
+                    entry.Workflow is { PageReader: { } reader, PageReaderModel: null }
+                    && Settings.IsModelPicker(reader)
+                    && current.Workflow is { PageReaderModel: { } readerPin } previousReader
+                    && previousReader.PageReader == reader
+                    && !settings.AllowsPickerModel(reader, true, readerPin)
                 )
-                    throw Invalid(
-                        "Choose an approved Claude page reader model to repair this draft."
-                    );
+                    throw Invalid(Settings.PinnedModelUnavailable(reader, "reader"));
                 if (
-                    entry.Workflow is { ProviderProfile: "claude", Model: null }
-                    && current.Workflow is { ProviderProfile: "claude", Model: { } classifierPin }
-                    && !settings.AllowsClaudeClassifierModel(classifierPin)
+                    entry.Workflow is { ProviderProfile: { } classifier, Model: null }
+                    && Settings.IsModelPicker(classifier)
+                    && current.Workflow is { Model: { } classifierPin } previousClassifier
+                    && settings.PickerClassifier(previousClassifier.ProviderProfile, classifierPin)
+                        == classifier
+                    && !settings.AllowsPickerModel(classifier, false, classifierPin)
                 )
-                    throw Invalid(
-                        "Choose an approved Claude classifier model to repair this draft."
-                    );
+                    throw Invalid(Settings.PinnedModelUnavailable(classifier, "classifier"));
                 entry = FreezeCapabilities(
                     c,
                     tx,
@@ -467,10 +519,27 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         PageReaderBindingUnavailable = false,
                     }
                 );
-                entry = Validate(c, tx, entry, false);
+                entry = Validate(
+                    c,
+                    tx,
+                    entry,
+                    false,
+                    readerDestinationSet: entry.Workflow?.PageReader == "openai"
+                );
+                // An unrelated draft edit must not change a legacy automatic profile.
+                if (
+                    current.Workflow is { ProviderProfile: null or "default" } original
+                    && requestedProfile is null or "default"
+                    && entry.Workflow is { Mode: "live" } resolved
+                    && original.Model == resolved.Model
+                )
+                    entry = entry with
+                    {
+                        Workflow = resolved with { ProviderProfile = original.ProviderProfile },
+                    };
                 var saved = entry with { Revision = current.Revision + 1 };
                 Update(c, tx, saved, current.Revision);
-                return saved;
+                return ProjectBindings(saved);
             }
         );
     }
@@ -565,17 +634,25 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 var entry = Get(c, tx, "workflow", reference.Id, reference.Version);
                 if (entry.Status != "published")
                     throw Conflict("The default workflow must be published.");
-                if (
-                    entry.Workflow is { Mode: "live" } live
-                    && settings.UnavailableClaudeStage(
-                        live.PageReader,
-                        live.PageReaderModel,
+                if (entry.Workflow is { Mode: "live" } live)
+                {
+                    // Use the same route resolution as intake, independently of credentials.
+                    var provider = settings.ResolveClassifierProvider(
                         live.ProviderProfile,
                         live.Model
+                    );
+                    if (
+                        settings.UnavailablePickerBinding(
+                            live.PageReader,
+                            live.PageReaderModel,
+                            live.PageReaderDestinationHash,
+                            provider,
+                            live.Model
+                        ) is
+                        { } error
                     )
-                        is { } stage
-                )
-                    throw Invalid(Settings.ClaudePinnedModelUnavailable(stage));
+                        throw Invalid(error);
+                }
                 SaveSetting(c, tx, "default", reference);
                 return reference;
             }
@@ -628,7 +705,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     config.PageReader
                 ),
             };
-        if (config.PageReader is "azure" or "openai" or "claude")
+        if (config.PageReader is "azure" or "openai" or "claude" or "gemini")
             settings.RequirePageReader(
                 config.PageReader,
                 config.PageReaderModel,
@@ -761,7 +838,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             throw Invalid("Workflow mode must be live or simulation.");
         if (
             config.PageReader
-            is not (null or TesseractPageReader.Id or "azure" or "openai" or "claude")
+            is not (null or TesseractPageReader.Id or "azure" or "openai" or "claude" or "gemini")
         )
             throw Invalid("Choose a supported page reader, or omit it to use the default reader.");
         if (
@@ -775,11 +852,16 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             throw Invalid("This classifier requires an explicit page reader.");
         if (config.PageReaderModel is not null)
         {
-            if (config.PageReader is not ("openai" or "claude"))
+            if (!Settings.IsModelPicker(config.PageReader))
                 throw Invalid("This page reader does not accept a model selection.");
             Text(config.PageReaderModel, "Page reader model", 200, true);
         }
-        Text(config.Model, "Model", 200, true);
+        Text(
+            config.Model,
+            "Model",
+            config.ProviderProfile == GoogleDocumentAiProfile.Id ? 512 : 200,
+            true
+        );
         if (
             config.Mode == "simulation"
             && (config.ProviderProfile != "default" || config.Model != Simulation.Model)
@@ -911,7 +993,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         {
             // This is a current allowlist check, not a binding that requires a new
             // save if the deployment restores admission for the exact model.
-            if (workflow.ProviderProfile == "claude")
+            if (Settings.IsModelPicker(workflow.ProviderProfile))
                 return entry;
             // Keep the stored values for the editor. Only a subsequent valid edit can clear this flag.
             return entry with { ClassifierBindingNeedsRepair = true };
@@ -938,7 +1020,8 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         SqliteTransaction tx,
         CatalogEntry entry,
         bool publishing,
-        bool copyStoredBinding = false
+        bool copyStoredBinding = false,
+        bool readerDestinationSet = false
     )
     {
         ValidateKey(entry.Kind, entry.Id, entry.Version);
@@ -980,35 +1063,35 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             case "workflow":
                 if (entry.Workflow is not { } workflow)
                     throw Invalid("Workflow configuration is required.");
-                if (workflow is { Mode: "live", ProviderProfile: "claude", Model: null })
-                    workflow = workflow with { Model = settings.ClaudeClassifierModel };
+                if (
+                    workflow is { Mode: "live", ProviderProfile: { } classifier, Model: null }
+                    && Settings.IsModelPicker(classifier)
+                    && classifier != GoogleDocumentAiProfile.Id
+                )
+                    workflow = workflow with { Model = settings.ClassifierModel(classifier) };
+                if (
+                    workflow.ProviderProfile == GoogleDocumentAiProfile.Id
+                    && string.IsNullOrWhiteSpace(workflow.Model)
+                )
+                    throw Invalid("Choose an approved Google Document AI processor.");
                 ValidateWorkflow(workflow);
-                if (workflow.PageReader == "claude" && !copyStoredBinding)
+                if (
+                    workflow.PageReader is { } reader
+                    && Settings.IsModelPicker(reader)
+                    && !copyStoredBinding
+                )
                 {
-                    var model = workflow.PageReaderModel ?? settings.ClaudeReaderModel;
-                    if (!settings.AllowsClaudeReaderModel(model))
-                        throw Invalid("Choose an approved Claude page reader model.");
+                    var model = workflow.PageReaderModel ?? settings.PageReaderModel(reader);
+                    if (!settings.AllowsPickerModel(reader, true, model))
+                        throw Invalid(Settings.PinnedModelUnavailable(reader, "reader"));
                     workflow = workflow with { PageReaderModel = model };
-                }
-                if (workflow.PageReader == "openai" && !copyStoredBinding)
-                {
-                    var approvedModel = settings.OpenAiReadModel;
-                    if (
-                        string.IsNullOrWhiteSpace(approvedModel)
-                        || workflow.PageReaderModel is not null
-                            && workflow.PageReaderModel != approvedModel
-                    )
-                        throw Invalid(
-                            "The page reader model must match the approved server model."
-                        );
-                    workflow = workflow with { PageReaderModel = approvedModel };
                 }
                 if (publishing && Settings.HasPageReaderDestination(workflow.PageReader))
                     settings.RequirePageReaderDestination(
                         workflow.PageReader!,
                         workflow.PageReaderDestinationHash
                     );
-                else if (!copyStoredBinding)
+                else if (!copyStoredBinding && !readerDestinationSet)
                     workflow = workflow with
                     {
                         PageReaderDestinationHash = Settings.HasPageReaderDestination(
@@ -1055,24 +1138,37 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         if (entry.Status is "draft" or "published")
         {
             bool draft = entry.Status == "draft";
+            var reader = live.PageReader;
+            var classifier = settings.PickerClassifier(live.ProviderProfile, live.Model);
             entry = entry with
             {
                 PageReaderBindingUnavailable =
-                    live.PageReader == "claude"
-                    && !settings.AllowsClaudeReaderModel(
-                        live.PageReaderModel ?? (draft ? settings.ClaudeReaderModel : null)
+                    reader is not null
+                    && Settings.IsModelPicker(reader)
+                    && (
+                        !settings.AllowsPickerModel(
+                            reader,
+                            true,
+                            live.PageReaderModel
+                                ?? (draft ? settings.PageReaderModel(reader) : null)
+                        )
+                        || settings.PickerReaderDestinationUnavailable(
+                            reader,
+                            live.PageReaderDestinationHash
+                        )
                     ),
-                ClassifierBindingUnavailable = live.ProviderProfile switch
-                {
-                    "custom" => !CustomBindingMatches(
-                        live.ClassifierBindingHash,
-                        settings.CustomClassifierBindingHash
-                    ),
-                    "claude" => !settings.AllowsClaudeClassifierModel(
-                        live.Model ?? (draft ? settings.ClaudeClassifierModel : null)
-                    ),
-                    _ => false,
-                },
+                ClassifierBindingUnavailable =
+                    live.ProviderProfile == "custom"
+                        ? !CustomBindingMatches(
+                            live.ClassifierBindingHash,
+                            settings.CustomClassifierBindingHash
+                        )
+                        : classifier is not null
+                            && !settings.AllowsPickerModel(
+                                classifier,
+                                false,
+                                live.Model ?? (draft ? settings.ClassifierModel(classifier) : null)
+                            ),
             };
         }
         if (live.ProviderProfile is not (null or "default"))
@@ -1090,7 +1186,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         catch (WorkflowException)
         {
             // Ambiguous or unknown legacy models remain visible, but cannot run.
-            return entry;
+            return entry with { ClassifierBindingUnavailable = entry.Status == "published" };
         }
     }
 
@@ -1197,7 +1293,15 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         );
                     })
                     .ToArray();
-                var classifierProviders = new List<string> { "jev", "openai", "claude", "local" };
+                var classifierProviders = new List<string>
+                {
+                    "jev",
+                    "openai",
+                    "claude",
+                    "gemini",
+                    "local",
+                    GoogleDocumentAiProfile.Id,
+                };
                 if (!string.IsNullOrWhiteSpace(settings.CustomClassifierModel))
                     classifierProviders.Add("custom");
                 if (!string.IsNullOrWhiteSpace(settings.JevImageModel))
@@ -1216,29 +1320,32 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     [
                         new(TesseractPageReader.Id, null, tesseract.Configured, tesseract.Reason),
                         new("azure", null, settings.AzureOcrConfigured),
-                        new("openai", settings.OpenAiReadModel, settings.OpenAiConfigured),
-                        new(
-                            "claude",
-                            Settings.IsSupportedClaudeModel(settings.ClaudeReaderModel)
-                                ? settings.ClaudeReaderModel
-                                : null,
-                            settings.ClaudeReaderConfigured
+                        .. new[] { "openai", "claude", "gemini" }.Select(id => new PageReaderInfo(
+                            id,
+                            settings.PickerDefault(id, reader: true),
+                            settings.PageReaderReady(id)
                         )
                         {
-                            Models = settings.ClaudeReaderModels,
-                        },
+                            Models = settings.PickerModels(id, reader: true),
+                        }),
                     ],
                     ClassifierProviders = classifierProviders
                         .Select(id => new ClassifierProviderInfo(
                             id,
-                            id == "claude"
-                            && !Settings.IsSupportedClaudeModel(settings.ClaudeClassifierModel)
-                                ? ""
+                            Settings.IsModelPicker(id)
+                                ? settings.PickerDefault(id, reader: false) ?? ""
                                 : settings.ClassifierModel(id),
                             settings.ClassifierReady(id)
                         )
                         {
-                            Models = id == "claude" ? settings.ClaudeClassifierModels : null,
+                            Models = settings.PickerModels(id, reader: false),
+                            ModelLabels =
+                                id == GoogleDocumentAiProfile.Id
+                                    ? settings.DocumentAiProfiles.ToDictionary(
+                                        profile => profile.Binding,
+                                        profile => profile.Label
+                                    )
+                                    : null,
                         })
                         .ToArray(),
                 };

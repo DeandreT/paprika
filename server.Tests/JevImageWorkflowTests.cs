@@ -19,6 +19,7 @@ public sealed class JevImageWorkflowTests : IDisposable
     );
 
     [Fact]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task ExplicitImageClassifierKeepsTheOtherReadersExactTextAndPageIdentity()
     {
         var config = Configuration();
@@ -29,7 +30,7 @@ public sealed class JevImageWorkflowTests : IDisposable
 
         Assert.Equal("review", completed.Status);
         Assert.Equal("openai", completed.Workflow!.PageReader);
-        Assert.Equal("fixture-reader", completed.Workflow.PageReaderModel);
+        Assert.Equal("gpt-6.1-terra", completed.Workflow.PageReaderModel);
         Assert.Equal("jev-image", completed.Workflow.ProviderProfile);
         Assert.Equal(Model, completed.Workflow.Model);
         Assert.Equal("jev-image-classification-v1", completed.PromptVersion);
@@ -207,6 +208,35 @@ public sealed class JevImageWorkflowTests : IDisposable
     }
 
     [Fact]
+    public async Task ImageThrottleHonorsTypeSafeMillisecondsAndKeepsTheReadCheckpoint()
+    {
+        var config = Configuration();
+        var store = new Store(config);
+        using var transport = new ServiceDouble("overloaded");
+        var packet = Intake(store, "jev-image", Model, 1);
+        using var processor = new PacketProcessor(
+            store,
+            new Providers(new Settings(config), store, transport),
+            new JobCoordinator()
+        );
+        var started = store.Clock.GetUtcNow();
+        var error = await Assert.ThrowsAsync<ProviderRequestException>(() =>
+            processor.Process(packet.Id, default)
+        );
+        Assert.True(error.Retryable);
+        Assert.True(error.NotBefore >= started.AddSeconds(60));
+        var wait = await Assert.ThrowsAsync<ProviderDeferredException>(() =>
+            processor.Process(packet.Id, default)
+        );
+        Assert.Equal(error.NotBefore, wait.NotBefore);
+        Assert.Equal(1, transport.ReaderRequests);
+        Assert.Single(transport.ClassifierRequests);
+        Assert.Single(store.Get(packet.Id)!.Pages);
+        AssertNoClassifierArtifact(packet.Id);
+    }
+
+    [Fact]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task ExistingJevTextSelectionNeverSendsThePageRaster()
     {
         var config = Configuration();
@@ -254,7 +284,7 @@ public sealed class JevImageWorkflowTests : IDisposable
                     ["paprika:JevModel"] = "jev-text-fixture",
                     ["paprika:JevImageModel"] = Model,
                     ["paprika:OpenAiApiKey"] = "synthetic-reader-fake-key",
-                    ["paprika:OpenAiReadModel"] = "fixture-reader",
+                    ["paprika:OpenAiReadModel"] = "gpt-6.1-terra",
                     ["paprika:OpenAiBaseUrl"] = "https://reader.example.test/v1",
                 }
             )
@@ -292,7 +322,7 @@ public sealed class JevImageWorkflowTests : IDisposable
                     ["shipment"],
                     [],
                     PageReader: "openai",
-                    PageReaderModel: "fixture-reader"
+                    PageReaderModel: "gpt-6.1-terra"
                 )
             )
         );
@@ -384,7 +414,7 @@ public sealed class JevImageWorkflowTests : IDisposable
                 Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
                 Assert.Equal("synthetic-reader-fake-key", request.Headers.Authorization?.Parameter);
                 Assert.False(request.Headers.Contains("TypeSafe-Danger-Zone-Images"));
-                Assert.Equal("fixture-reader", body.GetProperty("model").GetString());
+                Assert.Equal("gpt-6.1-terra", body.GetProperty("model").GetString());
                 var data = body.GetProperty("input")[0]
                     .GetProperty("content")[1]
                     .GetProperty("image_url")
@@ -416,7 +446,10 @@ public sealed class JevImageWorkflowTests : IDisposable
                 );
             }
 
+            // System One v1 OpenAPI and image opt-in: https://docs.typesafe.ai/api/system-one.md
+            // https://docs.typesafe.ai/images.md
             Assert.Equal("https://api.typesafe.ai/v1/systemone", request.RequestUri.AbsoluteUri);
+            ProviderRequestContracts.JsonPost(request, "/v1/systemone");
             Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
             Assert.Equal(SecretMarker, request.Headers.Authorization?.Parameter);
             var state = body.GetProperty("state");
@@ -488,6 +521,12 @@ public sealed class JevImageWorkflowTests : IDisposable
                 };
             if (reply == "malformed-answers")
                 return JsonReply(new { model = Model, answers = ResponseMarker });
+            if (reply == "overloaded")
+            {
+                var failure = new HttpResponseMessage((HttpStatusCode)529);
+                failure.Headers.TryAddWithoutValidation("retry-after-ms", "60000");
+                return failure;
+            }
 
             var choice =
                 reply == "unpublished-label" ? "invoice"

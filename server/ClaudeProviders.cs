@@ -22,9 +22,6 @@ public sealed partial class Settings
     public string ClaudeClassifierModel =>
         config[ClaudePrefix + "ClassifierModel"] ?? ClaudeHaikuModel;
 
-    internal static bool IsSupportedClaudeModel(string model) =>
-        SupportedClaudeModels.Contains(model);
-
     private string ClaudeKey =>
         config[ClaudePrefix + "ApiKey"] ?? config["ANTHROPIC_API_KEY"] ?? "";
 
@@ -36,47 +33,13 @@ public sealed partial class Settings
     public bool ClaudeClassifierConfigured =>
         ClaudeClassifierModels.Length > 0 && IsValidClaudeKey(ClaudeClassifierKey);
 
-    internal string[] ClaudeReaderModels =>
-        AllowedClaudeModels("ReaderAllowedModels", ClaudeReaderModel);
-    internal string[] ClaudeClassifierModels =>
-        AllowedClaudeModels("ClassifierAllowedModels", ClaudeClassifierModel);
+    internal string[] ClaudeReaderModels => PickerModels("claude", reader: true)!;
+    internal string[] ClaudeClassifierModels => PickerModels("claude", reader: false)!;
 
     internal bool AllowsClaudeReaderModel(string? model) => ClaudeReaderModels.Contains(model);
 
     internal bool AllowsClaudeClassifierModel(string? model) =>
         ClaudeClassifierModels.Contains(model);
-
-    internal string? UnavailableClaudeStage(
-        string? pageReader,
-        string? readerModel,
-        string? classifier,
-        string? classifierModel
-    ) =>
-        pageReader == "claude" && !AllowsClaudeReaderModel(readerModel) ? "reader"
-        : classifier == "claude" && !AllowsClaudeClassifierModel(classifierModel) ? "classifier"
-        : null;
-
-    internal static string ClaudePinnedModelUnavailable(string stage) =>
-        $"The pinned Claude {stage} model is unavailable. Select a current model in a new workflow version or restore access to the pinned model if it is still supported.";
-
-    private string[] AllowedClaudeModels(string setting, string defaultModel)
-    {
-        // An explicitly invalid stage default must not silently enable the stage.
-        if (!IsSupportedClaudeModel(defaultModel))
-            return [];
-        var section = config.GetSection(ClaudePrefix + setting);
-        var entries = section.GetChildren().ToArray();
-        if (section.Value is null && entries.Length == 0)
-            return [.. SupportedClaudeModels];
-        if (section.Value is not null && entries.Length > 0)
-            return [];
-        var allowed = section.Value is { } list
-            ? list.Split(',', StringSplitOptions.TrimEntries)
-            : entries.Select(entry => entry.Value).ToArray();
-        if (!allowed.All(model => SupportedClaudeModels.Contains(model)))
-            return [];
-        return SupportedClaudeModels.Where(model => allowed.Contains(model)).ToArray();
-    }
 
     internal static bool IsValidClaudeKey(string key) =>
         key.Length is > 0 and <= 1024 && key.All(c => c is >= '!' and <= '~');
@@ -162,21 +125,6 @@ public sealed partial class Providers
         + workflow.Instructions
         + "\n\nPublished type criteria:\n"
         + JsonSerializer.Serialize(criteria);
-
-    internal void CheckClaudePins(WorkflowSnapshot workflow)
-    {
-        if (
-            workflow.Mode == "live"
-            && settings.UnavailableClaudeStage(
-                workflow.PageReader,
-                workflow.PageReaderModel,
-                workflow.ProviderProfile,
-                workflow.Model
-            )
-                is { } stage
-        )
-            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable(stage));
-    }
 
     internal async Task<string> ClaudeReadPage(
         Packet packet,
@@ -283,7 +231,7 @@ public sealed partial class Providers
             || workflow.PageReaderModel != requestedModel
             || !settings.AllowsClaudeReaderModel(requestedModel)
         )
-            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable("reader"));
+            throw new ClaudeStageException(Settings.PinnedModelUnavailable("claude", "reader"));
         var key = settings.ClaudeReaderKey;
         RequireClaudeStage(packet, key, "reader");
         return key;
@@ -432,7 +380,7 @@ public sealed partial class Providers
             || workflow.Model != requestedModel
             || !settings.AllowsClaudeClassifierModel(requestedModel)
         )
-            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable("classifier"));
+            throw new ClaudeStageException(Settings.PinnedModelUnavailable("claude", "classifier"));
         var key = settings.ClaudeClassifierKey;
         RequireClaudeStage(packet, key, "classifier");
         return key;
@@ -518,6 +466,7 @@ public sealed partial class Providers
         {
             response = await Send(
                 packet,
+                ProviderRoute.Claude,
                 () =>
                 {
                     var request = new HttpRequestMessage(HttpMethod.Post, ClaudeMessagesUrl);

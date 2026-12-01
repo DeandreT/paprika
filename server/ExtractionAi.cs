@@ -260,7 +260,8 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
                     409,
                     "AI field extraction requires a live workflow with configured OpenAI credentials."
                 );
-            var (answer, usage) = await Ask(attempt.PacketId, definition, pages, key, ct);
+            store.RequireProviderReady(attempt.PacketId);
+            var (answer, usage) = await Ask(attempt, definition, pages, key, ct);
 
             ct.ThrowIfCancellationRequested();
             using var write = store.Open();
@@ -344,7 +345,7 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
         new(409, "Packet changed during AI extraction. Reload it.");
 
     private async Task<(ExtractionAiAnswer Answer, Dictionary<string, int>? Usage)> Ask(
-        string packetId,
+        Attempt attempt,
         ExtractionDefinition definition,
         (string Id, string Text)[] pages,
         string key,
@@ -417,7 +418,7 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
             Encoding.UTF8,
             "application/json"
         );
-        var bytes = await SendBounded(request, ct);
+        var bytes = await SendBounded(attempt, request, ct);
         try
         {
             using var json = JsonDocument.Parse(bytes);
@@ -446,7 +447,7 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
             return (
                 new(
                     key,
-                    packetId,
+                    attempt.PacketId,
                     ContractVersion,
                     requestedModel,
                     model,
@@ -510,7 +511,11 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
         return counts;
     }
 
-    private async Task<byte[]> SendBounded(HttpRequestMessage request, CancellationToken ct)
+    private async Task<byte[]> SendBounded(
+        Attempt attempt,
+        HttpRequestMessage request,
+        CancellationToken ct
+    )
     {
         using var client = factory.CreateClient("providers");
         // ResponseHeadersRead doesn't apply HttpClient.Timeout to body reads.
@@ -523,23 +528,30 @@ public sealed class ExtractionAi(Settings settings, Store store, IHttpClientFact
                 HttpCompletionOption.ResponseHeadersRead,
                 deadline.Token
             );
-            if (
-                response.StatusCode
-                    is HttpStatusCode.TooManyRequests
-                        or HttpStatusCode.RequestTimeout
-                || (int)response.StatusCode >= 500
-            )
-                throw new HttpRequestException(
-                    "Provider is temporarily unavailable.",
-                    null,
-                    response.StatusCode
-                );
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException(
-                    response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                        ? "Provider rejected credentials or access. Check the configured key and permissions before retrying."
-                        : "Provider request failed. Check configuration and quota, then retry."
+            {
+                var failure = await ProviderRetry.ReadFailure(
+                    response,
+                    ProviderRoute.OpenAi,
+                    store.Clock.GetUtcNow(),
+                    ct
                 );
+                // Interactive requests have no dead letter to acknowledge. A finite wait
+                // still applies; an unknown delay stops this submission without an automatic retry.
+                var wait =
+                    attempt.Status == "processing"
+                        ? failure.Wait
+                        : failure.Wait with
+                        {
+                            RecoveryRequired = false,
+                        };
+                if (wait.IsActive(store.Clock.GetUtcNow()))
+                    store.SaveProviderWait(attempt.PacketId, wait);
+                ct.ThrowIfCancellationRequested();
+                if (failure.Retryable || failure.Quota)
+                    throw failure;
+                throw new InvalidOperationException(failure.Message);
+            }
             if (response.Content.Headers.ContentLength > MaxResponseBytes)
                 throw OversizedResponse();
             await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);

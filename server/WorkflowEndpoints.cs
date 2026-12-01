@@ -4,6 +4,35 @@ public sealed record CatalogRevisionRequest(int Revision);
 
 public sealed record CatalogCloneRequest(int Revision, string Name);
 
+public sealed record EditCatalogRequest(
+    string Kind,
+    string Id,
+    int Version,
+    int Revision,
+    string Status,
+    string Name,
+    string Description,
+    TypeConfig? DocumentType = null,
+    ReleaseConfig? Release = null,
+    WorkflowConfig? Workflow = null,
+    bool RebindPageReader = false
+)
+{
+    internal CatalogEntry ToEntry() =>
+        new(
+            Kind,
+            Id,
+            Version,
+            Revision,
+            Status,
+            Name,
+            Description,
+            DocumentType,
+            Release,
+            Workflow
+        );
+}
+
 public static class WorkflowEndpoints
 {
     public static WorkflowSelection Selection(IFormCollection form)
@@ -75,8 +104,16 @@ public static class WorkflowEndpoints
         Describe(
             api.MapPut(
                 "/catalog/{kind}/{id}/{version:int}",
-                (string kind, string id, int version, CatalogEntry request, Store store) =>
-                    Result(() => store.Workflows.Edit(kind, id, version, request))
+                (string kind, string id, int version, EditCatalogRequest request, Store store) =>
+                    Result(() =>
+                        store.Workflows.Edit(
+                            kind,
+                            id,
+                            version,
+                            request.ToEntry(),
+                            request.RebindPageReader
+                        )
+                    )
             ),
             "EditCatalogEntry",
             "Edit an exact draft revision"

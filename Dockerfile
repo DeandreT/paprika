@@ -20,7 +20,10 @@ RUN --mount=type=bind,from=ui,source=/src/client,target=/src/client \
     pwsh -NoProfile -File /src/scripts/licensing/collect-notices.ps1 -PackageDirectory /out
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble@sha256:12b1135f5f8b3c0a214f2a680ff2033dff4f684f445d6c697d9524ceeb303586
-RUN apt-get update && apt-get install -y --no-install-recommends libfontconfig1 fonts-dejavu-core \
+# Use Canonical's HTTPS Azure archive with the image's existing Ubuntu suites and signing key.
+RUN sed -Ei 's@^(URIs: )http://(archive|security)\.ubuntu\.com/ubuntu/?$@\1https://azure.archive.ubuntu.com/ubuntu/@' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update -o APT::Update::Error-Mode=any \
+    && apt-get install -y --no-install-recommends libfontconfig1 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o app -g app -m 0700 /data
 WORKDIR /app

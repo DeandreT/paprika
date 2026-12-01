@@ -65,6 +65,7 @@ public sealed class UploadWorkflowTests
     }
 
     [Fact]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task LiveMultipartRunsDurableWorkerReviewAndApprovedExport()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
@@ -396,6 +397,9 @@ public sealed class UploadWorkflowTests
             {
                 if (request.RequestUri!.Host == "ocr.example.test")
                 {
+                    // Azure Document Intelligence v4.0 (2024-11-30): binary analyze, then GET the returned Operation-Location.
+                    // https://learn.microsoft.com/rest/api/aiservices/document-models/analyze-document-from-stream?view=rest-aiservices-v4.0
+                    Assert.Equal("https", request.RequestUri.Scheme);
                     Assert.Equal(
                         AzureKey,
                         request.Headers.GetValues("Ocp-Apim-Subscription-Key").Single()
@@ -421,13 +425,17 @@ public sealed class UploadWorkflowTests
                         var accepted = new HttpResponseMessage(HttpStatusCode.Accepted);
                         accepted.Headers.Add(
                             "Operation-Location",
-                            $"https://ocr.example.test/operations/{index}"
+                            $"https://ocr.example.test/documentintelligence/documentModels/prebuilt-read/analyzeResults/{index:D8}-0000-0000-0000-000000000000?api-version=2024-11-30"
                         );
                         return accepted;
                     }
                     Assert.Equal(HttpMethod.Get, request.Method);
-                    int operation = int.Parse(request.RequestUri.Segments.Last());
-                    Assert.Equal(Polls++, operation);
+                    Assert.Null(request.Content);
+                    int operation = Polls++;
+                    Assert.Equal(
+                        $"https://ocr.example.test/documentintelligence/documentModels/prebuilt-read/analyzeResults/{operation:D8}-0000-0000-0000-000000000000?api-version=2024-11-30",
+                        request.RequestUri.AbsoluteUri
+                    );
                     // Return reversed OCR pages to verify canonical page-number ordering.
                     var texts = operation == 0 ? Texts[..3] : Texts[3..];
                     return Json(
@@ -455,13 +463,16 @@ public sealed class UploadWorkflowTests
                     "https://api.typesafe.ai/v1/systemone",
                     request.RequestUri.AbsoluteUri
                 );
-                Assert.Equal(HttpMethod.Post, request.Method);
-                Assert.Equal("Bearer", request.Headers.Authorization!.Scheme);
-                Assert.Equal(JevKey, request.Headers.Authorization.Parameter);
+                // TypeSafe System One v1 text route, no image opt-in or assets.
+                // https://docs.typesafe.ai/api/system-one.md
+                ProviderRequestContracts.JsonPost(request, "/v1/systemone");
+                ProviderRequestContracts.Bearer(request, JevKey);
+                Assert.False(request.Headers.Contains("TypeSafe-Danger-Zone-Images"));
                 Assert.False(request.Headers.Contains("Ocp-Apim-Subscription-Key"));
                 Assert.Equal("application/json", request.Content!.Headers.ContentType!.MediaType);
                 using var payload = JsonDocument.Parse(await request.Content.ReadAsStringAsync(ct));
                 var root = payload.RootElement;
+                Assert.False(root.TryGetProperty("assets", out _));
                 Assert.Equal("integration-request-model", root.GetProperty("model").GetString());
                 int page = Classifications++;
                 Assert.Equal(

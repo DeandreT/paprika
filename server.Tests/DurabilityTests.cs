@@ -500,6 +500,11 @@ public sealed class DurabilityTests : IDisposable
         );
         Assert.DoesNotContain("private-provider-marker", store.Get(p.Id)!.Error!);
         transport.Repaired = true;
+        await Until(() =>
+        {
+            using var connection = store.Open();
+            return store.ActiveProviderWait(connection, null, store.Get(p.Id)!) is null;
+        });
         Assert.Equal(200, await operations.Replay(Guid.Parse(letter.Id), default));
         await Until(() => store.Get(p.Id)!.Status == "review");
         Assert.Equal(attempts + 1, transport.Calls);

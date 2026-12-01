@@ -87,7 +87,42 @@ public sealed class Source : PacketFile
     )]
     public SourceOrigin? Origin { get; set; }
     public string? OperationUrl { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public DateTimeOffset? AzureNextPollAt { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public bool? AzurePollRecoveryRequired { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+    )]
+    public int AzurePendingPolls { get; set; }
+
+    internal ProviderWait AzurePollWait =>
+        AzurePollRecoveryRequired is null && AzureNextPollAt == DateTimeOffset.MaxValue
+            ? new(RecoveryRequired: true)
+            : new(AzureNextPollAt, AzurePollRecoveryRequired == true);
+
+    internal void SetAzurePollWait(ProviderWait wait)
+    {
+        AzureNextPollAt = wait.NotBefore;
+        AzurePollRecoveryRequired =
+            wait.RecoveryRequired || wait.NotBefore == DateTimeOffset.MaxValue
+                ? wait.RecoveryRequired
+                : null;
+    }
+
     public string? OcrJson { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public GoogleDocumentAiGroup[]? GoogleDocumentAiGroups { get; set; }
 }
 
 public sealed record ArchiveMemberOrigin(int Occurrence, string Path, string Sha256);

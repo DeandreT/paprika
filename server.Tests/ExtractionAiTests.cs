@@ -129,6 +129,7 @@ public sealed class ExtractionAiTests
     }
 
     [Fact]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task GroundedValuesAreExtractedAndUngroundedValuesHaveNoEvidence()
     {
         using var db = new ExtractionTestDatabase();
@@ -139,6 +140,9 @@ public sealed class ExtractionAiTests
             db.Store,
             new Fake(r =>
             {
+                // Responses v1 structured outputs: https://developers.openai.com/api/docs/guides/structured-outputs
+                ProviderRequestContracts.JsonPost(r, "/v1/responses");
+                ProviderRequestContracts.Bearer(r, "test-placeholder");
                 requests.Add(
                     (
                         r.RequestUri!.ToString(),
@@ -170,7 +174,29 @@ public sealed class ExtractionAiTests
         Assert.Equal("gpt-test-read", body.GetProperty("model").GetString());
         var format = body.GetProperty("text").GetProperty("format");
         Assert.Equal("json_schema", format.GetProperty("type").GetString());
+        Assert.Equal("extracted_fields", format.GetProperty("name").GetString());
         Assert.True(format.GetProperty("strict").GetBoolean());
+        var schema = format.GetProperty("schema");
+        Assert.Equal("object", schema.GetProperty("type").GetString());
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(
+            ["pickup", "carrier", "driver"],
+            schema.GetProperty("required").EnumerateArray().Select(x => x.GetString())
+        );
+        foreach (var property in schema.GetProperty("properties").EnumerateObject())
+        {
+            var field = property.Value;
+            Assert.False(field.GetProperty("additionalProperties").GetBoolean());
+            Assert.Equal(
+                ["value", "quote"],
+                field.GetProperty("required").EnumerateArray().Select(x => x.GetString())
+            );
+            foreach (var member in field.GetProperty("properties").EnumerateObject())
+                Assert.Equal(
+                    ["string", "null"],
+                    member.Value.GetProperty("type").EnumerateArray().Select(x => x.GetString())
+                );
+        }
         Assert.Equal(
             ["pickup", "carrier", "driver"],
             format
@@ -262,7 +288,7 @@ public sealed class ExtractionAiTests
         var error = await Assert.ThrowsAnyAsync<Exception>(() =>
             ai.PrepareConfiguredAsync(p, default)
         );
-        Assert.IsType(expected, error);
+        Assert.IsAssignableFrom(expected, error);
         Assert.DoesNotContain("secret", error.Message);
         Assert.Empty(Answers(db.Store, p, Definition));
         Assert.Equal(0, UsageArtifacts(db.Store));

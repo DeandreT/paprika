@@ -144,14 +144,14 @@ public static class ApiDescription
                     }
                     if (context.JsonTypeInfo.Type == typeof(WorkflowConfig))
                     {
-                        // Only an explicit Claude classifier can resolve a missing model.
+                        // Only a classifier with an explicit model picker can resolve a missing model.
                         schema.Required?.Remove("model");
                         if (
                             schema.Properties?.TryGetValue("model", out var model) == true
                             && model is OpenApiSchema classifierModel
                         )
                             classifierModel.Description =
-                                "Exact classifier model ID. Omit or use null only for an explicit Claude classifier to use its allowed server default.";
+                                "Exact classifier model ID. Omit or use null for an explicit Claude, OpenAI, or Gemini classifier to use its allowed server default.";
                     }
                     return Task.CompletedTask;
                 }
@@ -253,7 +253,7 @@ public static class ApiDescription
                         {
                             Required = true,
                             Description =
-                                "Repeat files for 1–50 PDF/PNG/JPEG files, at most 25 MiB and 250 source pages. Omit workflowId/workflowVersion to select the published default. Draft previews require testRun=true and workflowRevision. Simulation uses local text extraction and literal keyword rules; live requires the supported provider profile. Idempotent replay retains its original snapshot before checking the current default or readiness.",
+                                "Send 1–50 PDF, PNG, JPEG, ZIP, DOCX or XLSX attachments, with at most 25 MiB of original bytes and 250 reviewable pages. Office files require configured LibreOffice. Omit workflowId/workflowVersion to select the published default. Draft previews require testRun=true and workflowRevision. Simulation uses local text extraction and literal keyword rules; live requires the supported provider profile. Idempotent replay retains its original snapshot before checking the current default or readiness.",
                             Content = new Dictionary<string, OpenApiMediaType>
                             {
                                 ["multipart/form-data"] = new()
@@ -267,6 +267,8 @@ public static class ApiDescription
                                             ["files"] = new OpenApiSchema
                                             {
                                                 Type = JsonSchemaType.Array,
+                                                Description =
+                                                    "Binary file contents. Send one files part for each attachment.",
                                                 MinItems = 1,
                                                 MaxItems = 50,
                                                 Items = new OpenApiSchema
