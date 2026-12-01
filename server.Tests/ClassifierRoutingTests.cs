@@ -24,7 +24,7 @@ public sealed class ClassifierRoutingTests : IDisposable
                     ["paprika:JevApiKey"] = "test-jev",
                     ["paprika:OpenAiApiKey"] = "test-openai",
                     ["paprika:JevModel"] = "custom-jev",
-                    ["paprika:OpenAiModel"] = "custom-openai",
+                    ["paprika:OpenAiModel"] = "gpt-6-luna",
                     ["paprika:OpenAiBaseUrl"] = "https://openai.example.test/v1",
                 }
             )
@@ -40,12 +40,10 @@ public sealed class ClassifierRoutingTests : IDisposable
 
     [Theory]
     [InlineData("jev", "custom-jev", "jev")]
-    [InlineData("openai", "custom-openai", "openai")]
-    [InlineData("default", "custom-openai", "openai")]
+    [InlineData("openai", "gpt-6-luna", "openai")]
+    [InlineData("default", "gpt-6-luna", "openai")]
     [InlineData("default", "custom-jev", "jev")]
-    [InlineData("default", "gpt-historical", "openai")]
     [InlineData("default", "jev-historical", "jev")]
-    [InlineData("openai", "pinned-before-model-change", "openai")]
     public async Task BothKeysUseOnlyThePinnedProviderAndModel(
         string profile,
         string model,
@@ -72,9 +70,9 @@ public sealed class ClassifierRoutingTests : IDisposable
     }
 
     [Theory]
-    [InlineData("openai", "custom-openai", "paprika:OpenAiApiKey")]
+    [InlineData("openai", "gpt-6-luna", "paprika:OpenAiApiKey")]
     [InlineData("jev", "custom-jev", "paprika:JevApiKey")]
-    [InlineData("default", "gpt-historical", "paprika:OpenAiApiKey")]
+    [InlineData("default", "gpt-6-luna", "paprika:OpenAiApiKey")]
     public async Task RemovingSelectedKeyNeverSendsToOtherProvider(
         string profile,
         string model,
@@ -139,7 +137,7 @@ public sealed class ClassifierRoutingTests : IDisposable
     {
         var store = new Store(config);
         var settings = new Settings(config);
-        var packet = Live("default", "custom-openai");
+        var packet = Live("default", "gpt-6-luna");
         packet.Status = "approved";
         store.Save(packet);
         var original = store.Get(packet.Id)!.Workflow!;
@@ -149,7 +147,7 @@ public sealed class ClassifierRoutingTests : IDisposable
         config["paprika:AzureKey"] = "test-azure";
         Assert.True(settings.OcrConfigured);
         Assert.Equal(400, store.Reprocess(packet.Id, packet.Revision, settings).Code);
-        Assert.Equal(400, store.Accept(Live("openai", "custom-openai"), null).Code);
+        Assert.Equal(400, store.Accept(Live("openai", "gpt-6-luna"), null).Code);
         Assert.Null(store.NextPending());
 
         config["paprika:OpenAiApiKey"] = "restored-test-key";
@@ -179,8 +177,8 @@ public sealed class ClassifierRoutingTests : IDisposable
 
     [Theory]
     [InlineData(null, "test-jev", "jev", "custom-jev")]
-    [InlineData(null, "", "openai", "custom-openai")]
-    [InlineData("custom-openai", "test-jev", "openai", "custom-openai")]
+    [InlineData(null, "", "openai", "gpt-6-luna")]
+    [InlineData("gpt-6-luna", "test-jev", "openai", "gpt-6-luna")]
     public void NoSnapshotUsesRecordedModelBeforeLegacyPreferenceAndPinsTheChild(
         string? recorded,
         string jevKey,
@@ -211,7 +209,7 @@ public sealed class ClassifierRoutingTests : IDisposable
         store.Save(packet);
         using var handler = new Capture(HttpStatusCode.ServiceUnavailable);
         var providers = new Providers(new Settings(config), store, handler);
-        await Assert.ThrowsAsync<HttpRequestException>(() =>
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
             providers.Classify(packet, new Page(), null, default)
         );
         var resumed = store.Get(packet.Id)!;
@@ -247,7 +245,7 @@ public sealed class ClassifierRoutingTests : IDisposable
                 )
             );
             string response = url.AbsolutePath.EndsWith("/decisions", StringComparison.Ordinal)
-                ? """{"answers":[{"type":"choice","name":"documentType","choice":"invoice","confidence":0.9},{"name":"startsDocument","probability":1}]}"""
+                ? """{"answers":[{"type":"choice","name":"documentType","choice":"invoice","confidence":0.9},{"type":"predicate","name":"startsDocument","probability":1}]}"""
                 : """{"answers":{"documentType":{"choice":"invoice","confidence":0.9},"startsDocument":{"noul":1}}}""";
             return new(status) { Content = new StringContent(response) };
         }

@@ -307,7 +307,7 @@ public sealed class TeacherCandidateApiTests
                 TestRun = true,
                 Workflow = WorkflowRegistry.Legacy(
                     "live",
-                    provider == "jev" ? "jev-fixture" : "gpt-fixture"
+                    provider == "jev" ? "jev-fixture" : "gpt-6-luna"
                 ) with
                 {
                     ProviderProfile = provider,
@@ -379,7 +379,12 @@ public sealed class TeacherCandidateApiTests
                             choice = Proposed,
                             confidence = .95,
                         },
-                        new { name = "startsDocument", probability = 1 },
+                        new
+                        {
+                            type = "predicate",
+                            name = "startsDocument",
+                            probability = 1,
+                        },
                     },
                 },
                 _ => throw new InvalidOperationException("Unexpected provider request."),

@@ -73,6 +73,7 @@ public sealed class CustomClassifierTransportTests : IDisposable
         };
 
     [Fact]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task PostsThePinnedModelAndWorkflowTypesWithBearerAuth()
     {
         var packet = Live();
@@ -81,6 +82,7 @@ public sealed class CustomClassifierTransportTests : IDisposable
         await new Providers(settings, store, handler).Classify(packet, page, null, default);
 
         var request = Assert.Single(handler.Requests);
+        // Paprika's own v1 HTTP contract: docs/providers.md#version-1-http-contract.
         Assert.Equal(HttpMethod.Post, request.Method);
         Assert.Equal(Endpoint, request.Url);
         Assert.Equal("application/json", request.MediaType);
@@ -102,6 +104,8 @@ public sealed class CustomClassifierTransportTests : IDisposable
             types["dispatch_sheet"]
         );
         Assert.Contains("Insufficient evidence", types["unknown"]);
+        AssertState(request, "Dispatch sheet", "");
+        Assert.False(request.Body.TryGetProperty("assets", out _));
         Assert.Equal("dispatch_sheet", page.PredictedType);
         Assert.Equal(0.9, page.Confidence);
         Assert.Equal(Model, packet.Processing!.Model);

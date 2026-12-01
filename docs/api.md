@@ -1,6 +1,8 @@
 # Use the packet API
 
-Start the [development API](development.md#run-in-separate-terminals) or the [packaged app](packaging.md). Import **http://127.0.0.1:5080/openapi/v1.json** into an OpenAPI client to see routes, schemas, status codes and binary response types. The server generates the OpenAPI 3.0 document from its routes and public DTOs.
+Start the [development API](development.md#run-in-separate-terminals) or the [packaged app](packaging.md), then open [the API docs](http://127.0.0.1:5080/docs) on the API server. The page shows operations, parameters, schemas and file types from the running server. In [shared mode](operations-platform.md), sign in to Paprika before opening the docs.
+
+To use an OpenAPI client, import `/openapi/v1.json` from the same server. The server generates this OpenAPI 3.0 document from its routes and public DTOs.
 
 For packet API writes, send `X-paprika: 1`. This is a request marker, not authentication. The legacy `X-PaperworkClassifier: 1` is also accepted. [Shared mode](operations-platform.md) additionally requires an authenticated identity with access to the workflow.
 

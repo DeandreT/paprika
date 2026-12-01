@@ -423,7 +423,15 @@ public static class OperationsPlatformRegistration
             {
                 var used = models.Where(model => selected.Contains((provider.Id, model))).ToArray();
                 if (used.Length > 0)
-                    readable.Add(provider with { Models = used });
+                    readable.Add(
+                        provider with
+                        {
+                            Models = used,
+                            ModelLabels = provider
+                                .ModelLabels?.Where(pair => used.Contains(pair.Key))
+                                .ToDictionary(pair => pair.Key, pair => pair.Value),
+                        }
+                    );
             }
             else if (selected.Contains((provider.Id, provider.Model)))
                 readable.Add(provider);

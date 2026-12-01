@@ -17,11 +17,21 @@ public sealed record ProcessPacket(string PacketId, string? WorkId = null);
 [Wolverine.Attributes.MessageIdentity("PaperworkClassifier.ProcessDelivery")]
 public sealed record ProcessDelivery(string DeliveryId, string? WorkId = null);
 
-public sealed class TransientWorkException()
-    : Exception("A transient local or provider operation failed.");
+public sealed class TransientWorkException(
+    bool provider = false,
+    DateTimeOffset? notBefore = null,
+    bool recoveryRequired = false
+) : Exception("A transient local or provider operation failed.")
+{
+    internal bool Provider { get; } = provider;
+    internal DateTimeOffset? NotBefore { get; } = notBefore;
+    internal bool RecoveryRequired { get; } = recoveryRequired;
+}
 
 public sealed class PermanentWorkException()
     : Exception("The operation could not be completed. Check configuration and source files.");
+
+internal sealed class ProviderQuotaWorkException() : Exception(ProviderRetry.QuotaMessage);
 
 public sealed class ProcessPacketHandler
 {
@@ -38,13 +48,13 @@ public sealed class ProcessPacketHandler
             return;
         try
         {
-            await processor.Process(command.PacketId, ct);
+            await processor.Process(command.PacketId, ct, deferAzurePolls: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not ProviderDeferredException)
         {
             throw Messaging.SafeFailure(ex);
         }
@@ -357,7 +367,10 @@ public sealed class WorkFailureRecorder(Store store)
             {
                 packet.Status = "failed";
                 packet.Error =
-                    "Processing failed. Inspect Messaging and correct the cause before retrying.";
+                    exception is ProviderQuotaWorkException ? ProviderRetry.QuotaMessage
+                    : store.ActiveProviderWait(c, tx, packet) is { } wait
+                        ? ProviderRetry.WaitMessage(wait)
+                    : "Processing failed. Inspect Messaging and correct the cause before retrying.";
                 packet.Processing = new("failed", packet.Processing?.Model);
                 packet.Audit.Add(
                     new(
@@ -497,17 +510,79 @@ public static class Messaging
     }
 
     internal static Exception SafeFailure(Exception ex) =>
-        ex is IOException or TimeoutException or TaskCanceledException
-        || ex
-            is HttpRequestException
-            {
-                StatusCode: null
-                    or System.Net.HttpStatusCode.TooManyRequests
-                    or System.Net.HttpStatusCode.RequestTimeout
-            }
-        || ex is HttpRequestException http && (int?)http.StatusCode >= 500
-            ? new TransientWorkException()
-            : new PermanentWorkException();
+        ex switch
+        {
+            TransientWorkException or PermanentWorkException or ProviderQuotaWorkException => ex,
+            ProviderRequestException { Quota: true } => new ProviderQuotaWorkException(),
+            ProviderRequestException { Retryable: true } failure => new TransientWorkException(
+                true,
+                failure.NotBefore,
+                failure.Wait.RecoveryRequired
+            ),
+            ProviderRequestException => new PermanentWorkException(),
+            IOException or TimeoutException or TaskCanceledException =>
+                new TransientWorkException(),
+            HttpRequestException http
+                when http.StatusCode
+                    is null
+                        or System.Net.HttpStatusCode.TooManyRequests
+                        or System.Net.HttpStatusCode.RequestTimeout
+                    || (int?)http.StatusCode >= 500 => new TransientWorkException(),
+            _ => new PermanentWorkException(),
+        };
+
+    private static readonly TimeSpan MaximumAutomaticProviderWait = TimeSpan.FromDays(1);
+
+    private static async ValueTask Retry(
+        IWolverineRuntime runtime,
+        IEnvelopeLifecycle lifecycle,
+        Exception exception
+    )
+    {
+        var store = runtime.Services.GetRequiredService<Store>();
+        var now = store.Clock.GetUtcNow();
+        var failure = (TransientWorkException)exception;
+        if (failure.RecoveryRequired)
+        {
+            await Fail(runtime, lifecycle, exception);
+            return;
+        }
+        double seconds = lifecycle.Envelope!.Attempts switch
+        {
+            1 => 1,
+            2 => 3,
+            _ => 10,
+        };
+        // Jitter the bounded fallback, never the provider's minimum.
+        var fallback = now.AddSeconds(
+            seconds * (failure.Provider ? 0.8 + Random.Shared.NextDouble() * 0.2 : 1)
+        );
+        var due = failure.NotBefore > fallback ? failure.NotBefore.Value : fallback;
+        if (failure.Provider && lifecycle.Envelope!.Message is ProcessPacket packet)
+            store.SaveProviderWait(packet.PacketId, new(due));
+        if (failure.Provider && due - now > MaximumAutomaticProviderWait)
+            await Fail(runtime, lifecycle, exception);
+        else
+            await lifecycle.ReScheduleAsync(due);
+    }
+
+    private static async ValueTask Defer(
+        IWolverineRuntime runtime,
+        IEnvelopeLifecycle lifecycle,
+        Exception exception
+    )
+    {
+        var wait = ((ProviderDeferredException)exception).Wait;
+        var now = runtime.Services.GetRequiredService<Store>().Clock.GetUtcNow();
+        if (wait.RecoveryRequired || wait.NotBefore - now > MaximumAutomaticProviderWait)
+        {
+            await Fail(runtime, lifecycle, exception);
+            return;
+        }
+        // Wolverine 6.64 increments before invoking the handler. This wake is not a failed attempt.
+        lifecycle.Envelope!.Attempts--;
+        await lifecycle.ReScheduleAsync(wait.NotBefore!.Value);
+    }
 
     private static async ValueTask Fail(
         IWolverineRuntime runtime,
@@ -567,16 +642,20 @@ public static class Messaging
                 .UseDurableInbox()
                 .MaximumParallelMessages(1);
             options
+                .Policies.OnException<ProviderDeferredException>()
+                .CustomActionIndefinitely(Defer, "Resume at the known provider time");
+            options
                 .Policies.OnException<TransientWorkException>()
-                .ScheduleRetry(
-                    TimeSpan.FromSeconds(1),
-                    TimeSpan.FromSeconds(3),
-                    TimeSpan.FromSeconds(10)
-                )
+                .CustomAction(Retry, "Reschedule first retry")
+                .Then.CustomAction(Retry, "Reschedule second retry")
+                .Then.CustomAction(Retry, "Reschedule third retry")
                 .Then.CustomActionIndefinitely(
                     Fail,
                     "Record terminal business failure and persist Wolverine dead letter"
                 );
+            options
+                .Policies.OnException<ProviderQuotaWorkException>()
+                .CustomActionIndefinitely(Fail, "Record provider quota failure");
             options
                 .Policies.OnException<PermanentWorkException>()
                 .CustomActionIndefinitely(

@@ -148,7 +148,9 @@ public static class PagePredictionEvidence
             applied.Confidence,
             synthetic,
             comparison,
-            "Validated classifier response",
+            applied.Operation == "openai-boundary-only"
+                ? "Validated boundary response; the workflow only allows Unknown"
+                : "Validated classifier response",
             AllowedLabels(workflow),
             applied.Operation
         );

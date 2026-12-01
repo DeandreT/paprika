@@ -846,6 +846,7 @@ public sealed class OperationsPlatformStore
                 "export_receipts",
                 "intake_keys",
                 "queue_work",
+                "provider_waits",
                 "replayed_letters",
                 "workflow_catalog",
                 "workflow_settings",
@@ -1144,6 +1145,15 @@ public sealed class OperationsPlatformStore
             );
             continuation.ExecuteNonQuery();
         }
+        using (
+            var waits = Command(
+                c,
+                deletion,
+                "DELETE FROM provider_waits WHERE packet_id=$id",
+                ("$id", packet.Id)
+            )
+        )
+            waits.ExecuteNonQuery();
         var complete = started with
         {
             At = DateTimeOffset.UtcNow,

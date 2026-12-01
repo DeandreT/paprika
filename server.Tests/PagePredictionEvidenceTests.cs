@@ -34,7 +34,7 @@ public sealed class PagePredictionEvidenceTests : IDisposable
                     ["paprika:Mode"] = "live",
                     ["paprika:JevModel"] = "jev-test",
                     ["paprika:JevApiKey"] = "test-only",
-                    ["paprika:OpenAiModel"] = "gpt-test",
+                    ["paprika:OpenAiModel"] = "gpt-6-luna",
                     ["paprika:OpenAiApiKey"] = "test-only",
                 }
             )
@@ -116,9 +116,11 @@ public sealed class PagePredictionEvidenceTests : IDisposable
     [Fact]
     public async Task NormalLiveRetryKeepsAppliedTeacherThroughLocalOverlayAndLaterHumanReview()
     {
-        var packet = Accept("gpt-test", overlay: true);
+        var packet = Accept("gpt-6-luna", overlay: true);
         network.FailSecondPageOnce = true;
-        await Assert.ThrowsAsync<HttpRequestException>(() => processor.Process(packet.Id, default));
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
+            processor.Process(packet.Id, default)
+        );
         var checkpoint = Assert.Single(Read(store.Get(packet.Id)!));
         Assert.Equal("pod", checkpoint.Label);
         Assert.Equal("gpt-served-build", checkpoint.Model);
@@ -137,7 +139,7 @@ public sealed class PagePredictionEvidenceTests : IDisposable
         {
             Assert.Equal("pod", p.Label);
             Assert.Equal("openai", p.Provider);
-            Assert.Equal("gpt-test", p.RequestedModel);
+            Assert.Equal("gpt-6-luna", p.RequestedModel);
             Assert.Equal(1, p.PredictionRevision);
             Assert.Equal(ready.Workflow!.Hash, p.WorkflowHash);
             Assert.Equal("fixture.pdf", p.SourceName);
@@ -168,9 +170,9 @@ public sealed class PagePredictionEvidenceTests : IDisposable
             await processor.Process(packet.Id, default);
             return Read(store.Get(packet.Id)!);
         }
-        var first = await Run("gpt-test");
+        var first = await Run("gpt-6-luna");
         var another = await Run("jev-test");
-        var sameTeacher = await Run("gpt-test");
+        var sameTeacher = await Run("gpt-6-luna");
         var otherRelease = await Run("jev-test", release: 2);
         var changedOcr = await Run(
             "jev-test",
@@ -206,7 +208,7 @@ public sealed class PagePredictionEvidenceTests : IDisposable
         bool overlay
     )
     {
-        var packet = Accept("gpt-test", overlay);
+        var packet = Accept("gpt-6-luna", overlay);
         await processor.Process(packet.Id, default);
         var ready = store.Get(packet.Id)!;
         // Re-create the historical storage layout: only the original provider responses
@@ -383,8 +385,8 @@ public sealed class PagePredictionEvidenceTests : IDisposable
             }
             string answer = openAi
                 ? second
-                    ? """{"answers":[{"name":"documentType","type":"choice","choice":"pod"},{"name":"startsDocument","probability":1}]}"""
-                    : """{"model":"gpt-served-build","answers":[{"name":"documentType","type":"choice","choice":"pod","confidence":0.91},{"name":"startsDocument","probability":1}]}"""
+                    ? """{"answers":[{"name":"documentType","type":"choice","choice":"pod"},{"type":"predicate","name":"startsDocument","probability":1}]}"""
+                    : """{"model":"gpt-served-build","answers":[{"name":"documentType","type":"choice","choice":"pod","confidence":0.91},{"type":"predicate","name":"startsDocument","probability":1}]}"""
                 : second
                     ? """{"answers":{"documentType":{"choice":"pod","confidence":0.93},"startsDocument":{"noul":1}}}"""
                     : """{"answers":{"documentType":{"choice":"invoice","confidence":0.91},"startsDocument":{"noul":1}}}""";

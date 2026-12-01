@@ -35,6 +35,15 @@ builder.Services.AddSingleton<IOperationsRetentionParticipant, ExtractionRetenti
 builder
     .Services.AddHttpClient("providers", c => c.Timeout = TimeSpan.FromSeconds(90))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<IGoogleDocumentAiTokenSource, GoogleDocumentAiAdcTokenSource>();
+builder.Services.AddSingleton<Func<GoogleDocumentAiClassifier>>(services =>
+    () => services.GetRequiredService<GoogleDocumentAiClassifier>()
+);
+builder
+    .Services.AddHttpClient<GoogleDocumentAiClassifier>(client =>
+        client.Timeout = TimeSpan.FromSeconds(90)
+    )
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 
 // Provider payloads and request URIs are private; do not enable HTTP request logging.
 builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.None);
@@ -122,6 +131,7 @@ app.UsePreviewEngineAssets();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapOpenApi();
+app.MapApiDocs();
 var api = app.MapGroup("/api")
     .WithTags("paprika")
     .WithMetadata(

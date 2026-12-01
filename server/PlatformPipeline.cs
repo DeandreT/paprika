@@ -240,6 +240,10 @@ public sealed class PlatformPipeline(
     private string[] Blockers(Packet packet)
     {
         var blockers = new List<string>();
+        if (packet.EffectiveWorkflow.ProviderProfile == GoogleDocumentAiProfile.Id)
+            blockers.Add(
+                "Review Google Document AI classification and page boundaries before approval."
+            );
         if (
             packet.EffectiveWorkflow.Capabilities?.Reference?.RequireVerified == true
             && !references.IsVerified(packet)

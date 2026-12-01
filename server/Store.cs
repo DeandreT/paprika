@@ -9,6 +9,7 @@ public sealed class Store
         "Idempotency key was already used for different content or workflow selection.";
     public string Root { get; }
     internal IConfiguration Configuration { get; }
+    internal TimeProvider Clock { get; }
     private readonly object gate = new();
     internal DurableQueue? Queue { get; private set; }
     public WorkflowRegistry Workflows { get; }
@@ -19,9 +20,10 @@ public sealed class Store
             DataSource = Path.Combine(Root, "jobs.sqlite"),
         }.ToString();
 
-    public Store(IConfiguration config, DurableQueue? queue = null)
+    public Store(IConfiguration config, DurableQueue? queue = null, TimeProvider? clock = null)
     {
         Configuration = config;
+        Clock = clock ?? TimeProvider.System;
         Queue = queue;
         Root = AppPaths.DataRoot(config);
         Directory.CreateDirectory(Root);
@@ -34,8 +36,35 @@ public sealed class Store
         q.CommandText =
             "CREATE TABLE IF NOT EXISTS queue_work(kind TEXT NOT NULL,id TEXT NOT NULL,work_id TEXT NOT NULL,PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS replayed_letters(id TEXT PRIMARY KEY,queued_at TEXT NOT NULL);";
         q.ExecuteNonQuery();
+        InitializeProviderWaits(c);
         Workflows = new WorkflowRegistry(this, new Settings(config));
         Workflows.Initialize();
+    }
+
+    private static void InitializeProviderWaits(SqliteConnection connection)
+    {
+        using var transaction = connection.BeginTransaction();
+        using var query = connection.CreateCommand();
+        query.Transaction = transaction;
+        query.CommandText = """
+            CREATE TABLE IF NOT EXISTS provider_waits(
+                packet_id TEXT PRIMARY KEY, not_before_utc_ticks INTEGER NOT NULL,
+                recovery_required INTEGER NOT NULL DEFAULT 0);
+            """;
+        query.ExecuteNonQuery();
+        query.CommandText =
+            "SELECT COUNT(*) FROM pragma_table_info('provider_waits') WHERE name='recovery_required'";
+        if (Convert.ToInt64(query.ExecuteScalar()) == 0)
+        {
+            query.CommandText = """
+                ALTER TABLE provider_waits ADD COLUMN recovery_required INTEGER NOT NULL DEFAULT 0;
+                UPDATE provider_waits SET not_before_utc_ticks=0,recovery_required=1
+                    WHERE not_before_utc_ticks=$legacy;
+                """;
+            query.Parameters.AddWithValue("$legacy", DateTimeOffset.MaxValue.UtcTicks);
+            query.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     internal SqliteConnection Open()
@@ -141,7 +170,7 @@ public sealed class Store
         var workflow = packet.EffectiveWorkflow;
         if (workflow.Mode != "live")
             return workflow;
-        if (workflow.PageReader is "azure" or "openai" or "claude")
+        if (workflow.PageReader is "azure" or "openai" or "claude" or "gemini")
             settings.RequirePageReader(
                 workflow.PageReader,
                 workflow.PageReaderModel,
@@ -364,6 +393,12 @@ public sealed class Store
         {
             return (null, ex.Code, ex.Message);
         }
+        if (
+            workflow.Mode == "live"
+            && workflow.Hash == parent.EffectiveWorkflow.Hash
+            && ActiveProviderWait(c, tx, parent) is { } wait
+        )
+            return (null, 409, ProviderRetry.WaitMessage(wait));
         var p = new Packet
         {
             Name = parent.Name,
@@ -548,6 +583,8 @@ public sealed class Store
                 return (null, 404, "Packet not found.");
             if (p.Status != "failed")
                 return (null, 409, "Only failed packets can be retried.");
+            if (ActiveProviderWait(c, tx, p) is { } wait)
+                return (null, 409, ProviderRetry.WaitMessage(wait));
             p.Status = "queued";
             p.Error = null;
             p.Audit.Add(new(DateTimeOffset.UtcNow, "retry requested", p.Revision));
@@ -558,6 +595,73 @@ public sealed class Store
     }
 
     internal void EnableMessaging(DurableQueue queue) => Queue = queue;
+
+    internal void SaveProviderWait(string packetId, ProviderWait wait)
+    {
+        using var c = Open();
+        using var q = c.CreateCommand();
+        q.CommandText = """
+            INSERT INTO provider_waits(packet_id,not_before_utc_ticks,recovery_required)
+            SELECT id,$time,$recovery FROM packets WHERE id=$id AND json_extract(json,'$.status') != 'cancelled'
+            ON CONFLICT(packet_id) DO UPDATE SET
+                not_before_utc_ticks=MAX(provider_waits.not_before_utc_ticks, excluded.not_before_utc_ticks),
+                recovery_required=MAX(provider_waits.recovery_required, excluded.recovery_required)
+            """;
+        q.Parameters.AddWithValue("$id", packetId);
+        q.Parameters.AddWithValue("$time", wait.NotBefore?.UtcTicks ?? 0);
+        q.Parameters.AddWithValue("$recovery", wait.RecoveryRequired);
+        q.ExecuteNonQuery();
+    }
+
+    internal ProviderWait? ActiveProviderWait(
+        SqliteConnection c,
+        SqliteTransaction? tx,
+        Packet packet
+    )
+    {
+        var wait = ProviderRetry.ReadWait(c, tx, packet.Id);
+        foreach (var source in packet.Sources)
+            if (source.OcrJson is null)
+                wait = wait.Merge(source.AzurePollWait);
+        return wait.IsActive(Clock.GetUtcNow()) ? wait : null;
+    }
+
+    internal void RequireProviderReady(string packetId)
+    {
+        using var c = Open();
+        var wait = ProviderRetry.ReadWait(c, null, packetId);
+        if (wait.IsActive(Clock.GetUtcNow()))
+            throw new ProviderDeferredException(wait);
+    }
+
+    // Only administrator dead-letter replay may call this, in the same transaction as its
+    // generation check, one-time replay claim and queued replacement.
+    internal bool CanReplayProviderWait(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        Packet packet,
+        bool acknowledge
+    )
+    {
+        var wait = ActiveProviderWait(c, tx, packet);
+        if (wait is null)
+            return !acknowledge;
+        if (
+            !acknowledge
+            || !wait.Value.RecoveryRequired
+            || wait.Value.NotBefore > Clock.GetUtcNow()
+        )
+            return false;
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText = "UPDATE provider_waits SET recovery_required=0 WHERE packet_id=$id";
+        q.Parameters.AddWithValue("$id", packet.Id);
+        q.ExecuteNonQuery();
+        foreach (var source in packet.Sources)
+            if (source.OcrJson is null && source.AzurePollWait is { RecoveryRequired: true } poll)
+                source.SetAzurePollWait(new(poll.NotBefore));
+        return true;
+    }
 
     internal void Commit(SqliteTransaction tx, object message)
     {

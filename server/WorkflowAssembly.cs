@@ -140,6 +140,110 @@ public static class WorkflowAssembly
         return result;
     }
 
+    internal static void ApplyGoogleDocumentAiCheckpoints(Packet packet, bool flagOverlayConflict)
+    {
+        foreach (var source in packet.Sources)
+        {
+            var pages = packet
+                .Pages.Where(page => page.SourceId == source.Id)
+                .OrderBy(page => page.PageNumber)
+                .ToArray();
+            var groups = source.GoogleDocumentAiGroups;
+            if (
+                groups is null
+                || pages.Length != source.PageCount
+                || !pages
+                    .Select(page => page.PageNumber)
+                    .SequenceEqual(Enumerable.Range(1, source.PageCount))
+            )
+                throw new GoogleDocumentAiException(
+                    "Google Document AI needs a complete source and page checkpoint."
+                );
+
+            int next = 1;
+            foreach (var group in groups)
+            {
+                if (
+                    group.FirstPage != next
+                    || group.LastPage < next
+                    || group.LastPage > pages.Length
+                )
+                    throw new GoogleDocumentAiException(
+                        "Google Document AI grouping checkpoint is incomplete."
+                    );
+                for (int number = next; number <= group.LastPage; number++)
+                {
+                    var page = pages[number - 1];
+                    double start = number == group.FirstPage ? 1 : 0;
+                    if (
+                        flagOverlayConflict
+                        && (page.PredictedType != group.Type || page.StartProbability != start)
+                    )
+                        AddPageReason(
+                            page,
+                            "Another configured prediction differs from Google Document AI; verify the type and boundary."
+                        );
+                    page.PredictedType = group.Type;
+                    page.Confidence = group.Confidence;
+                    page.StartProbability = start;
+                    if (group.ReviewReason is { } reason)
+                        AddPageReason(page, reason);
+                }
+                next = group.LastPage + 1;
+            }
+            if (next != pages.Length + 1)
+                throw new GoogleDocumentAiException(
+                    "Google Document AI grouping checkpoint is incomplete."
+                );
+        }
+    }
+
+    internal static void FlagGoogleDocumentAiBoundaryConflicts(Packet packet)
+    {
+        foreach (var source in packet.Sources)
+        {
+            var pages = packet
+                .Pages.Where(page => page.SourceId == source.Id)
+                .OrderBy(page => page.PageNumber)
+                .ToArray();
+            var pageIds = pages.Select(page => page.Id).ToHashSet();
+            var documents = packet
+                .Documents.Where(doc => doc.PageIds.Any(pageIds.Contains))
+                .ToArray();
+            var groups = source.GoogleDocumentAiGroups!;
+            bool conflict =
+                documents.Length != groups.Length
+                || documents
+                    .Zip(groups)
+                    .Any(pair =>
+                        !pair.First.PageIds.SequenceEqual(
+                            pages[(pair.Second.FirstPage - 1)..pair.Second.LastPage]
+                                .Select(page => page.Id)
+                        )
+                    );
+            foreach (var document in documents)
+            {
+                if (conflict)
+                    Reason(
+                        document,
+                        "A workflow split rule differs from the Google Document AI grouping; review the original boundaries."
+                    );
+                foreach (
+                    var reason in pages
+                        .Where(page => document.PageIds.Contains(page.Id))
+                        .SelectMany(page => page.ReviewReasons)
+                )
+                    Reason(document, reason);
+            }
+        }
+    }
+
+    private static void AddPageReason(Page page, string reason)
+    {
+        if (!page.ReviewReasons.Contains(reason))
+            page.ReviewReasons.Add(reason);
+    }
+
     public static void RequiredIdentifiers(Packet packet)
     {
         foreach (var doc in packet.Documents)

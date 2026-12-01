@@ -64,7 +64,7 @@ flowchart TD
 
 ## Catalog
 
-`GET /api/workflows` includes `classifierProviders` and `pageReaders` alongside `entries`, `defaultWorkflow`, `policies`, `providerProfiles`, `liveModel`, and `stats`. Provider rows include `id`, `model` and `configured`. The Claude rows also have `models: string[]`, the exact choices approved for that stage. `model` remains the server default; the allowed list can exclude that default. `configured` reports stage readiness (credentials and at least one approved model for Claude). `liveModel` is retained for older clients. Simulation uses `local-simulation-1`.
+`GET /api/workflows` includes `classifierProviders` and `pageReaders` alongside `entries`, `defaultWorkflow`, `policies`, `providerProfiles`, `liveModel`, and `stats`. Provider rows include `id`, `model` and `configured`. The Claude, OpenAI, and Gemini rows also have `models: string[]`, the exact choices approved for that stage. `model` is the configured default; select it only when it is in `models`. The Google Document AI classifier has explicit processor versions in `models`, with display names in `modelLabels` and no default. `configured` reports local stage configuration, not a remote access check. `liveModel` is retained for older clients. Simulation uses `local-simulation-1`.
 
 `canUpload` describes the current caller's permission. In shared mode a non-administrator sees only classifier rows used by the published workflows they can read. A live legacy entry may include `resolvedClassifierProvider`; if it is absent on an entry with profile `default` or `null`, the UI must not guess from the visible rows. An ambiguous or obsolete workflow can be copied into a draft for repair. Select a valid classifier and save that draft before publishing it.
 
@@ -80,7 +80,7 @@ flowchart TD
 Mutations use the `X-paprika: 1` header and return the saved `CatalogEntry`, except setting the default returns `VersionRef`:
 
 - `POST /api/workflows/catalog`: create draft; body `{ kind, id?, name, description, documentType?, release?, workflow? }`.
-- `PUT /api/workflows/catalog/{kind}/{id}/{version}`: edit draft; body is full entry including expected `revision`.
+- `PUT /api/workflows/catalog/{kind}/{id}/{version}`: edit draft; body is full entry including expected `revision`. If the server's OpenAI reader destination changed, saving the same pinned reader and model returns `400` without changing the draft. Include the request-only field `rebindPageReader: true` to deliberately adopt the current server destination; the server computes the binding and ignores a supplied hash. Publish the repaired draft to use it for new work.
 - `POST /api/workflows/catalog/{kind}/{id}/{version}/publish`: `{ revision }`.
 - `POST /api/workflows/catalog/{kind}/{id}/{version}/archive`: `{ revision }`.
 - `POST /api/workflows/catalog/{kind}/{id}/{version}/versions`: `{ revision }`; create new draft version copied from this entry.

@@ -170,9 +170,7 @@ public sealed class ClaudeProviderTests
             );
             Assert.True(stage.GetProperty("configured").GetBoolean());
         }
-        Assert.False(
-            FindProvider(catalog, "pageReaders", "openai").TryGetProperty("models", out _)
-        );
+        Assert.False(FindProvider(catalog, "pageReaders", "azure").TryGetProperty("models", out _));
         Assert.False(
             FindProvider(catalog, "classifierProviders", "jev").TryGetProperty("models", out _)
         );
@@ -772,6 +770,7 @@ public sealed class ClaudeProviderTests
     [InlineData("azure", "claude", "azure-submit,azure-poll,claude-classifier")]
     [InlineData("openai", "claude", "openai-reader,claude-classifier")]
     [InlineData("claude", "claude", "claude-reader,claude-classifier")]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task PublishedStagesMixIndependently(
         string reader,
         string classifier,
@@ -842,6 +841,7 @@ public sealed class ClaudeProviderTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Trait("Category", ProviderRequestContracts.Category)]
     public async Task SharedClaudeConnectionReadsAndClassifiesEachMissingPageOnce(
         bool retryAfterFailure
     )
@@ -1204,6 +1204,21 @@ public sealed class ClaudeProviderTests
         Assert.Contains(error, Text(failed, "error"));
         Assert.Empty(List(failed, "pages"));
         Assert.Empty(List(failed, "documents"));
+        Assert.Equal("claude-reader", Assert.Single(app.Transport.Calls));
+        Assert.Null(app.Transport.Failure);
+    }
+
+    [Fact]
+    public async Task MessagesSpendCapStopsNormalPacketWorkerWithoutRetry()
+    {
+        await using var app = new App(readerKey: true);
+        app.Transport.ReaderSpendCap = true;
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", "local");
+        var packet = await Upload(client, WorkflowId, ("receipt.png", ReceiptImage()));
+        var failed = await Finish(client, Text(packet, "id"));
+        Assert.Equal("failed", Text(failed, "status"));
+        Assert.Equal(ProviderRetry.QuotaMessage, Text(failed, "error"));
         Assert.Equal("claude-reader", Assert.Single(app.Transport.Calls));
         Assert.Null(app.Transport.Failure);
     }
@@ -1693,7 +1708,7 @@ public sealed class ClaudeProviderTests
                             ["paprika:JevImageModel"] = jevImage ? JevImageModel : "",
                             ["paprika:OpenAiApiKey"] = openAi ? "fake-openai-key" : "",
                             ["paprika:OpenAiBaseUrl"] = "https://api.openai.com/v1",
-                            ["paprika:OpenAiReadModel"] = "openai-vision-fixture",
+                            ["paprika:OpenAiReadModel"] = "gpt-6.1-terra",
                             ["paprika:Anthropic:ApiKey"] = sharedClaudeKey ? ReaderKey : "",
                             ["ANTHROPIC_API_KEY"] = "",
                             ["paprika:Anthropic:ReaderModel"] = ReaderModel,
@@ -1756,6 +1771,7 @@ public sealed class ClaudeProviderTests
         public string ExpectedShipment { get; set; } = "000047";
         public int RequestCount => Volatile.Read(ref requests);
         public bool RejectAnyRequest { get; set; }
+        public bool ReaderSpendCap { get; set; }
         public Func<int, FakeReply> ReaderResponse { get; set; } =
             _ => new(JsonSerializer.Serialize(new { status = "transcribed", text = ReadText }));
         public Func<int, JsonElement, FakeReply> ClassifierResponse { get; set; } =
@@ -1806,6 +1822,10 @@ public sealed class ClaudeProviderTests
 
         private HttpResponseMessage Claude(HttpRequestMessage request, JsonElement body)
         {
+            // Messages, API revision 2026-10-21; image blocks and structured output.
+            // https://platform.claude.com/docs/en/api/messages/create
+            // https://platform.claude.com/docs/en/build-with-claude/structured-outputs
+            ProviderRequestContracts.JsonPost(request, "/v1/messages");
             Assert.Equal(
                 "2026-10-21",
                 Assert.Single(request.Headers.GetValues("anthropic-version"))
@@ -1864,6 +1884,10 @@ public sealed class ClaudeProviderTests
             Assert.Equal(reads && classifies ? 2 : 1, blocks.Length);
             if (reads)
             {
+                Assert.Equal(
+                    ["transcribed", "no_text", "unreadable"],
+                    List(properties.GetProperty("status"), "enum").Select(x => x.GetString())
+                );
                 Assert.Equal("string", Text(properties.GetProperty("text"), "type"));
                 Assert.Contains("leading zeros", Text(body, "system"));
                 AssertClaudeImage(blocks[0]);
@@ -1872,10 +1896,21 @@ public sealed class ClaudeProviderTests
             if (!classifies)
             {
                 Calls.Enqueue("claude-reader");
+                if (ReaderSpendCap)
+                    return new(HttpStatusCode.TooManyRequests)
+                    {
+                        Content = new StringContent(
+                            """{"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"""
+                        ),
+                    };
                 reply = ReaderResponse(++readers);
             }
             else
             {
+                Assert.Equal(
+                    ["start", "continuation", "uncertain"],
+                    List(properties.GetProperty("boundary"), "enum").Select(x => x.GetString())
+                );
                 Assert.Equal(
                     new[] { "unknown", Type },
                     List(properties.GetProperty("documentType"), "enum")
@@ -2090,7 +2125,7 @@ public sealed class ClaudeProviderTests
         {
             Calls.Enqueue("openai-reader");
             Assert.Equal("fake-openai-key", request.Headers.Authorization?.Parameter);
-            Assert.Equal("openai-vision-fixture", Text(body, "model"));
+            Assert.Equal("gpt-6.1-terra", Text(body, "model"));
             Assert.Contains(List(Assert.Single(List(body, "input")), "content"), item =>
                 Text(item, "type") == "input_image"
             );

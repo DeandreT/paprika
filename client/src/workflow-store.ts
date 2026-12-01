@@ -1,25 +1,31 @@
 import { Injectable, computed, inject, signal } from "@angular/core";
 import { HttpClient, HttpErrorResponse } from "@angular/common/http";
 import { firstValueFrom } from "rxjs";
-import { CatalogEntry, ClassifierId, ClassifierProvider, LegacyClassifierId, PageReaderId, PageReaderInfo, VersionRef, WorkflowCatalog, WorkflowConfig, SplitPolicy } from "./models";
+import { CatalogEntry, ClassifierId, ClassifierProvider, GenerativeProviderId, LegacyClassifierId, PageReaderId, PageReaderInfo, StagePickerProviderId, VersionRef, WorkflowCatalog, WorkflowConfig, SplitPolicy } from "./models";
 
 export const splitPolicy = (mode: SplitPolicy["mode"] = "classifier"): SplitPolicy => ({ mode, pageCount: 1, pattern: "" });
 export const refKey = (ref: VersionRef | null | undefined) => ref ? `${ref.id}@${ref.version}` : "";
-export const classifierNames: Record<ClassifierId, string> = { jev: "Jev", openai: "OpenAI Decisions", custom: "Self-hosted classifier", claude: "Claude", local: "Local keyword rules", "jev-image": "Jev (page image)" };
-export const pageReaderNames: Record<PageReaderId, string> = { tesseract: "Tesseract (English, local)", azure: "Azure Document Intelligence", openai: "OpenAI vision", claude: "Claude vision" };
+export const classifierNames: Record<ClassifierId, string> = { jev: "Jev", openai: "OpenAI Decisions", custom: "Self-hosted classifier", claude: "Claude", gemini: "Google Gemini", "google-document-ai": "Google Document AI", local: "Local keyword rules", "jev-image": "Jev (page image)" };
+export const pageReaderNames: Record<PageReaderId, string> = { tesseract: "Tesseract (English, local)", azure: "Azure Document Intelligence", openai: "OpenAI vision", claude: "Claude vision", gemini: "Google Gemini vision" };
 type Binding = Pick<WorkflowConfig, "providerProfile" | "model" | "mode">;
 type BindingProjection = Pick<CatalogEntry, "resolvedClassifierProvider" | "classifierBindingUnavailable" | "status">;
 const isLegacyClassifierId = (id: unknown): id is LegacyClassifierId => id === "jev" || id === "openai";
+export const hasReaderPicker = (id: unknown): id is GenerativeProviderId =>
+  id === "claude" || id === "openai" || id === "gemini";
+export const hasStagePicker = (id: unknown): id is StagePickerProviderId =>
+  hasReaderPicker(id) || id === "google-document-ai";
 const isClassifierId = (id: unknown): id is ClassifierId =>
-  isLegacyClassifierId(id) || id === "custom" || id === "claude" || id === "local" || id === "jev-image";
+  hasStagePicker(id) || id === "jev" || id === "custom" || id === "local" || id === "jev-image";
 const isPageReaderId = (id: unknown): id is PageReaderId =>
-  id === "tesseract" || id === "azure" || id === "openai" || id === "claude";
+  hasReaderPicker(id) || id === "tesseract" || id === "azure";
 
-function claudeModelSelection(provider: PageReaderInfo | ClassifierProvider | undefined, pin: string | undefined, draft: boolean, blocked = false) {
+function modelSelection(provider: PageReaderInfo | ClassifierProvider | undefined, pin: string | null | undefined, useDefault: boolean, blocked = false) {
   const defaultModel = provider?.model || "";
   const models = provider?.models ?? [];
-  const model = pin || (draft && models.includes(defaultModel) ? defaultModel : "");
-  return { defaultModel, models, model, providerAvailable: !!provider, available: !blocked && models.includes(model) };
+  const model = pin ?? (useDefault && models.includes(defaultModel) ? defaultModel : "");
+  const allowed = models.includes(model) && !!model;
+  const modelLabels = provider && "modelLabels" in provider ? provider.modelLabels : undefined;
+  return { defaultModel, models, model, modelLabels, allowed, available: allowed && !blocked };
 }
 
 export function pageReaderInfo(workflow: WorkflowConfig, readers: PageReaderInfo[], automaticReady: boolean, entry: Pick<CatalogEntry, "status" | "pageReaderBindingUnavailable">) {
@@ -28,13 +34,13 @@ export function pageReaderInfo(workflow: WorkflowConfig, readers: PageReaderInfo
     : { ready: automaticReady, text: automaticReady ? "OCR configured (automatic)" : "OCR provider needs configuration." };
   const reader = readers.find(candidate => candidate.id === workflow.pageReader);
   const name = pageReaderNames[workflow.pageReader];
-  if (workflow.pageReader === "claude") {
-    const claudeModel = claudeModelSelection(reader, workflow.pageReaderModel, entry.status === "draft", entry.pageReaderBindingUnavailable);
-    const { model, available } = claudeModel;
+  if (hasReaderPicker(workflow.pageReader)) {
+    const picker = modelSelection(reader, workflow.pageReaderModel, entry.status === "draft", entry.pageReaderBindingUnavailable);
+    const { model, allowed, available } = picker;
     const label = model ? `${name} · ${model}` : name;
-    if (!available) return { ready: false, claudeModel, text: `${label} · ${model ? "Pinned model unavailable" : "Choose an approved reader model"}` };
-    if (!reader?.configured) return { ready: false, claudeModel, text: `${label} · Not configured` };
-    return { ready: true, claudeModel, text: label };
+    const status = !available ? (allowed ? "Pinned endpoint unavailable" : model ? "Pinned model unavailable" : "Choose an approved reader model")
+      : reader?.configured ? "" : "Not configured";
+    return { id: workflow.pageReader, name, provider: reader, ready: !status, picker, text: status ? `${label} · ${status}` : label };
   }
   if (!reader?.configured) return { ready: false, text: reader?.reason || `${name} needs server configuration.` };
   if ((reader.model || undefined) !== workflow.pageReaderModel)
@@ -49,18 +55,20 @@ export function classifierInfo(workflow: Binding, providers: ClassifierProvider[
   const id = isClassifierId(profile) ? profile
     : (profile === "default" || profile == null) && isLegacyClassifierId(resolvedLegacy) ? resolvedLegacy : undefined;
   const provider = providers.find(p => p.id === id);
-  const claudeModel = id === "claude"
-    ? claudeModelSelection(provider, workflow.model, projection.status === "draft", projection.classifierBindingUnavailable)
+  const isProcessor = id === "google-document-ai";
+  const picker = hasStagePicker(id)
+    ? modelSelection(provider, workflow.model, projection.status === "draft" && profile === id && !isProcessor, projection.classifierBindingUnavailable)
     : undefined;
-  const model = claudeModel?.model ?? workflow.model;
-  const modelMatches = claudeModel?.available ?? (!!provider && provider.model === model && !!model);
-  const bindingUnavailable = id === "custom" && projection.classifierBindingUnavailable === true;
+  const model = picker?.model ?? workflow.model;
+  const modelMatches = picker?.allowed ?? (!!provider && provider.model === model && !!model);
+  const bindingUnavailable = (id === "custom" || !!picker) && projection.classifierBindingUnavailable === true;
   const ready = modelMatches && provider?.configured === true && !bindingUnavailable;
   const name = id ? classifierNames[id] : "Unresolved classifier";
-  const status = !model ? claudeModel ? "Choose an approved Claude classifier model." : "Choose a classifier to pin its model."
+  const modelLabel = model && (picker?.modelLabels?.[model] ?? model);
+  const status = !model ? picker ? `Choose an approved ${name} ${isProcessor ? "processor" : "classifier model"}.` : "Choose a classifier to pin its model."
     : !id ? `${name} · ${model}. This model needs an explicit provider.`
-    : `${name} · ${model} · ${!modelMatches ? "Pinned model unavailable" : bindingUnavailable ? "Pinned endpoint unavailable" : ready ? "Configured" : "Not configured"}`;
-  return { id, name, provider, claudeModel, modelMatches, bindingUnavailable, ready, status };
+    : `${name} · ${modelLabel} · ${!modelMatches ? `Pinned ${isProcessor ? "processor" : "model"} unavailable` : bindingUnavailable ? "Pinned endpoint unavailable" : ready ? "Configured" : "Not configured"}`;
+  return { id, name, isProcessor, provider, picker, modelMatches, bindingUnavailable, ready, status };
 }
 export const apiError = (error: unknown, fallback: string) => {
   const body = error instanceof HttpErrorResponse ? error.error : null;
@@ -78,10 +86,10 @@ export function normalizeEntry(entry: CatalogEntry): CatalogEntry {
   if (value.kind === "workflow") value.workflow = {
     release: value.workflow?.release ?? { id: "", version: 1 },
     mode: value.workflow?.mode ?? "simulation",
-    providerProfile: value.workflow?.providerProfile ?? "default",
-    model: value.workflow?.model ?? "",
+    providerProfile: value.workflow ? value.workflow.providerProfile : "default",
+    model: value.workflow?.model,
     ...(value.workflow?.pageReader ? { pageReader: value.workflow.pageReader } : {}),
-    ...(value.workflow?.pageReaderModel ? { pageReaderModel: value.workflow.pageReaderModel } : {}),
+    ...(value.workflow?.pageReaderModel != null ? { pageReaderModel: value.workflow.pageReaderModel } : {}),
     instructions: value.workflow?.instructions ?? "",
     defaultSplit: { ...splitPolicy(), ...value.workflow?.defaultSplit },
     identifierKinds: Array.isArray(value.workflow?.identifierKinds) ? value.workflow.identifierKinds : [],

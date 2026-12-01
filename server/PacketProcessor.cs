@@ -9,13 +9,14 @@ public sealed class PacketProcessor(
     JobCoordinator jobs,
     PlatformPipeline? platform = null,
     QualityStore? quality = null,
-    TesseractPageReader? tesseract = null
+    TesseractPageReader? tesseract = null,
+    Func<GoogleDocumentAiClassifier>? createDocumentAi = null
 ) : IDisposable
 {
     // Also protect direct calls; durable queues themselves have concurrency one.
     private readonly SemaphoreSlim gate = new(1, 1);
 
-    public async Task Process(string packetId, CancellationToken ct)
+    public async Task Process(string packetId, CancellationToken ct, bool deferAzurePolls = false)
     {
         await gate.WaitAsync(ct);
         try
@@ -23,7 +24,8 @@ public sealed class PacketProcessor(
             var packet = store.Get(packetId);
             if (packet is null || packet.Status is not ("queued" or "processing"))
                 return;
-            await ProcessPending(packet, ct);
+            store.RequireProviderReady(packetId);
+            await ProcessPending(packet, ct, deferAzurePolls);
         }
         finally
         {
@@ -31,7 +33,7 @@ public sealed class PacketProcessor(
         }
     }
 
-    private async Task ProcessPending(Packet packet, CancellationToken ct)
+    private async Task ProcessPending(Packet packet, CancellationToken ct, bool deferAzurePolls)
     {
         var watch = Stopwatch.StartNew();
         using var job = jobs.Begin(packet.Id, ct);
@@ -40,22 +42,22 @@ public sealed class PacketProcessor(
         {
             token.ThrowIfCancellationRequested();
             var workflow = packet.EffectiveWorkflow;
-            // Check the whole Claude binding before any reader or classifier, including
+            // Check model selections before any reader or classifier, including
             // when a resumed run already has checkpoints from one or both stages.
-            providers.CheckClaudePins(workflow);
+            providers.CheckWorkflowPins(packet);
             packet.Status = "processing";
             packet.Error = null;
             packet.Processing = new("reading", packet.Processing?.Model);
             store.Save(packet);
             if (workflow.PageReader is { } explicitReader)
-                await ReadExplicitAsync(packet, explicitReader, token);
+                await ReadExplicitAsync(packet, explicitReader, token, deferAzurePolls);
             else if (packet.Mode == "live")
             {
                 // Stable IDs and OCR artifacts let a restarted job resume without another OCR submission.
                 foreach (var source in packet.Sources)
                 {
                     token.ThrowIfCancellationRequested();
-                    var texts = await providers.Ocr(packet, source, token);
+                    var texts = await providers.Ocr(packet, source, token, deferAzurePolls);
                     for (int i = 0; i < texts.Count; i++)
                     {
                         var page = packet.Pages.SingleOrDefault(p =>
@@ -71,15 +73,26 @@ public sealed class PacketProcessor(
                     }
                     store.Save(packet);
                 }
-                await ClassifyPendingAsync(packet, token);
+                if (workflow.ProviderProfile != GoogleDocumentAiProfile.Id)
+                    await ClassifyPendingAsync(packet, token);
             }
             else if (packet.Mode == "simulation")
                 Simulation.Process(packet, store, token);
+            bool documentAiSelected = workflow.ProviderProfile == GoogleDocumentAiProfile.Id;
+            if (documentAiSelected)
+                await ClassifyDocumentAiSourcesAsync(packet, token);
             token.ThrowIfCancellationRequested();
             if (platform is not null)
                 await platform.BeforeAssemblyAsync(packet, token);
+            if (documentAiSelected)
+                WorkflowAssembly.ApplyGoogleDocumentAiCheckpoints(
+                    packet,
+                    flagOverlayConflict: true
+                );
             var checkpointDocuments = packet.Documents;
             packet.Documents = WorkflowAssembly.Assemble(packet);
+            if (documentAiSelected)
+                WorkflowAssembly.FlagGoogleDocumentAiBoundaryConflicts(packet);
             if (packet.EffectiveWorkflow.Capabilities is not null)
             {
                 foreach (var document in packet.Documents)
@@ -169,8 +182,12 @@ public sealed class PacketProcessor(
             when (ex
                     is TesseractException
                         or ClaudeStageException
+                        or GeminiStageException
+                        or GoogleDocumentAiException
+                        or WorkflowBindingException
                         or JevImageStageException
                         or OpenAiReadException
+                        or OpenAiDecisionException
                 || ex is WorkflowException && packet.EffectiveWorkflow.PageReader is not null
             )
         {
@@ -192,7 +209,12 @@ public sealed class PacketProcessor(
         }
     }
 
-    private async Task ReadExplicitAsync(Packet packet, string id, CancellationToken ct)
+    private async Task ReadExplicitAsync(
+        Packet packet,
+        string id,
+        CancellationToken ct,
+        bool deferAzurePolls
+    )
     {
         var workflow = packet.EffectiveWorkflow;
         bool localClassifier = packet.Mode == "simulation" || workflow.ProviderProfile == "local";
@@ -222,18 +244,26 @@ public sealed class PacketProcessor(
                 (source, page, previous, token) =>
                     providers.ClaudeReadAndClassifyPage(packet, source, page, previous, token)
             );
-        else if (id == "claude")
+        else if (id is "claude" or "gemini")
             await Simulation.ReadPagesAsync(
                 packet,
                 store,
                 (source, page, token) =>
-                    providers.ClaudeReadPage(
-                        packet,
-                        source,
-                        page,
-                        workflow.PageReaderModel!,
-                        token
-                    ),
+                    id == "claude"
+                        ? providers.ClaudeReadPage(
+                            packet,
+                            source,
+                            page,
+                            workflow.PageReaderModel!,
+                            token
+                        )
+                        : providers.GeminiReadPage(
+                            packet,
+                            source,
+                            page,
+                            workflow.PageReaderModel!,
+                            token
+                        ),
                 localClassifier,
                 ct
             );
@@ -252,7 +282,7 @@ public sealed class PacketProcessor(
                 {
                     if (source != last)
                     {
-                        texts = await providers.Ocr(packet, source, token);
+                        texts = await providers.Ocr(packet, source, token, deferAzurePolls);
                         if (texts.Count != source.PageCount)
                             throw new WorkflowException(
                                 503,
@@ -269,8 +299,38 @@ public sealed class PacketProcessor(
         else
             throw new WorkflowException(400, "The packet has an unsupported page reader.");
 
-        if (!localClassifier)
+        if (!localClassifier && workflow.ProviderProfile != GoogleDocumentAiProfile.Id)
             await ClassifyPendingAsync(packet, ct);
+    }
+
+    private async Task ClassifyDocumentAiSourcesAsync(Packet packet, CancellationToken ct)
+    {
+        var workflow = packet.EffectiveWorkflow;
+        if (packet.Mode != "live" || workflow.Mode != "live")
+            throw new GoogleDocumentAiException("Google Document AI requires a Live workflow.");
+        var settings = new Settings(store.Configuration);
+        var profile = settings.DocumentAiProfile(workflow.Model)
+            ?? throw new GoogleDocumentAiException(
+                Settings.PinnedModelUnavailable(GoogleDocumentAiProfile.Id, "classifier")
+            );
+        var documentAi = createDocumentAi?.Invoke()
+            ?? throw new GoogleDocumentAiException("Google Document AI is unavailable.");
+
+        packet.PromptVersion = "google-document-ai-1";
+        packet.TaxonomyVersion = $"{workflow.ReleaseId}@{workflow.ReleaseVersion}";
+        packet.Processing = new("classifying", workflow.Model);
+        foreach (var source in packet.Sources)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (source.GoogleDocumentAiGroups is not null)
+                continue;
+            source.GoogleDocumentAiGroups = (
+                await documentAi.ClassifyAsync(store, packet, source, profile, ct)
+            ).ToArray();
+            // Keep the full normalized partition as one atomic source checkpoint.
+            store.Save(packet);
+        }
+        WorkflowAssembly.ApplyGoogleDocumentAiCheckpoints(packet, flagOverlayConflict: false);
     }
 
     private async Task ClassifyPendingAsync(Packet packet, CancellationToken ct)

@@ -86,6 +86,55 @@ public sealed class ExtractionAiIntakeTests
         Assert.Equal(1, app.Transport.Calls);
     }
 
+    [Fact]
+    public async Task ManualResubmissionHonorsTheSameDelayWithoutStartingAnAutomaticRetry()
+    {
+        using var app = new Host();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add("X-paprika", "1");
+        app.Transport.Throttle = true;
+        var store = app.Services.GetRequiredService<Store>();
+        var definition = new ExtractionDefinition(
+            "pickup",
+            1,
+            [new("address", Description: "Pickup address")],
+            [],
+            "invoice"
+        );
+        using var saved = await client.PostAsJsonAsync("/api/extraction/definitions", definition);
+        saved.EnsureSuccessStatusCode();
+        var packet = new Packet { Mode = "live", Status = "review" };
+        var page = new Page { Text = "Pickup at 15 Example Rd." };
+        packet.Pages.Add(page);
+        packet.Documents.Add(new Document { Type = "invoice", PageIds = [page.Id] });
+        packet.Workflow = WorkflowRegistry.Legacy("live", "gpt-6-luna") with
+        {
+            Capabilities = new(
+                Extraction: new(
+                    definition.Id,
+                    definition.Version,
+                    ExtractionStorage.Hash(definition),
+                    definition
+                )
+            ),
+        };
+        store.Save(packet);
+        var url = $"/api/extraction/{packet.Id}/run";
+        var request = new ExtractionRunRequest(packet.Revision, definition.Id, definition.Version);
+        using var throttled = await client.PostAsJsonAsync(url, request);
+        Assert.Equal(HttpStatusCode.BadGateway, throttled.StatusCode);
+        Assert.Contains("Retry is available", await throttled.Content.ReadAsStringAsync());
+        using var repeated = await client.PostAsJsonAsync(url, request);
+        Assert.Equal(HttpStatusCode.BadGateway, repeated.StatusCode);
+        Assert.Contains("Retry is available", await repeated.Content.ReadAsStringAsync());
+        Assert.Equal(1, app.Transport.Calls);
+        app.Clock.Now = app.Clock.Now.AddMinutes(1);
+        app.Transport.Throttle = false;
+        using var recovered = await client.PostAsJsonAsync(url, request);
+        recovered.EnsureSuccessStatusCode();
+        Assert.Equal(2, app.Transport.Calls);
+    }
+
     private sealed class Host : WebApplicationFactory<Program>
     {
         private readonly string root = Path.Combine(
@@ -93,6 +142,7 @@ public sealed class ExtractionAiIntakeTests
             "paprika-ai-intake-" + Guid.NewGuid().ToString("N")
         );
         public Fake Transport { get; } = new();
+        public ManualClock Clock { get; } = new();
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -109,10 +159,12 @@ public sealed class ExtractionAiIntakeTests
                     )
             );
             builder.ConfigureServices(services =>
+            {
+                services.AddSingleton<TimeProvider>(Clock);
                 services
                     .AddHttpClient("providers")
-                    .ConfigurePrimaryHttpMessageHandler(() => Transport)
-            );
+                    .ConfigurePrimaryHttpMessageHandler(() => Transport);
+            });
         }
 
         protected override void Dispose(bool disposing)
@@ -129,6 +181,7 @@ public sealed class ExtractionAiIntakeTests
     private sealed class Fake : HttpMessageHandler
     {
         public int Calls { get; private set; }
+        public bool Throttle { get; set; }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -140,6 +193,12 @@ public sealed class ExtractionAiIntakeTests
                 request.RequestUri!.ToString()
             );
             Calls++;
+            if (Throttle)
+            {
+                var throttled = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                throttled.Headers.TryAddWithoutValidation("Retry-After", "60");
+                return Task.FromResult(throttled);
+            }
             var fields = JsonSerializer.Serialize(
                 new
                 {
@@ -166,5 +225,12 @@ public sealed class ExtractionAiIntakeTests
                 }
             );
         }
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 }

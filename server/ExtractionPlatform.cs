@@ -1251,6 +1251,7 @@ public static class ExtractionEndpoints
                         when (!ct.IsCancellationRequested
                             && e
                                 is HttpRequestException
+                                    or ProviderDeferredException
                                     or InvalidOperationException
                                     or IOException
                                     or TimeoutException
@@ -1260,7 +1261,19 @@ public static class ExtractionEndpoints
                         return Results.Json(
                             new
                             {
-                                error = "AI field extraction failed. Check the provider configuration and availability, then retry.",
+                                error = e switch
+                                {
+                                    ProviderDeferredException deferred => deferred.Message,
+                                    ProviderRequestException { Quota: true } =>
+                                        ProviderRetry.QuotaMessage,
+                                    ProviderRequestException { Wait.RecoveryRequired: true } =>
+                                        "The provider returned a delay outside the supported time range. Check the provider before submitting again.",
+                                    ProviderRequestException failure
+                                        when failure.Wait.IsActive(s.Clock.GetUtcNow()) =>
+                                        ProviderRetry.WaitMessage(failure.Wait),
+                                    _ =>
+                                        "AI field extraction failed. Check the provider configuration and availability, then retry.",
+                                },
                             },
                             statusCode: 502
                         );

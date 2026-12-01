@@ -111,8 +111,8 @@ export interface WorkflowCapabilities {
 export interface WorkflowConfig {
   release: VersionRef;
   mode: "simulation" | "live";
-  providerProfile: string;
-  model: string;
+  providerProfile?: string | null;
+  model?: string | null;
   pageReader?: PageReaderId;
   pageReaderModel?: string;
   instructions: string;
@@ -139,9 +139,11 @@ export interface WorkflowStats extends VersionRef {
   packets: number; review: number; failed: number; approved: number; corrections: number;
 }
 export type LegacyClassifierId = "jev" | "openai";
-export type ClassifierId = LegacyClassifierId | "custom" | "claude" | "local" | "jev-image";
-export interface ClassifierProvider { id: ClassifierId; model: string; configured: boolean; models?: string[] }
-export type PageReaderId = "tesseract" | "azure" | "openai" | "claude";
+export type GenerativeProviderId = "claude" | "openai" | "gemini";
+export type StagePickerProviderId = GenerativeProviderId | "google-document-ai";
+export type ClassifierId = LegacyClassifierId | StagePickerProviderId | "custom" | "local" | "jev-image";
+export interface ClassifierProvider { id: ClassifierId; model: string | null; configured: boolean; models?: string[]; modelLabels?: Record<string, string> }
+export type PageReaderId = GenerativeProviderId | "tesseract" | "azure";
 export interface PageReaderInfo { id: PageReaderId; model: string | null; configured: boolean; reason?: string | null; models?: string[] }
 export interface WorkflowCatalog {
   canUpload: boolean;

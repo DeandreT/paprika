@@ -364,7 +364,7 @@ public sealed class ReviewedFieldEvidenceTests
 
     private static async Task<Packet> ProcessInvoice(Host host, Store store)
     {
-        var workflow = WorkflowRegistry.Legacy("live", "gpt-fixture") with
+        var workflow = WorkflowRegistry.Legacy("live", "gpt-6-luna") with
         {
             ProviderProfile = "openai",
             Capabilities = new(
@@ -420,7 +420,7 @@ public sealed class ReviewedFieldEvidenceTests
                             ["paprika:OpenAiApiKey"] = "test-placeholder",
                             ["paprika:OpenAiBaseUrl"] = "https://fixture.example.test/v1",
                             ["paprika:OpenAiReadModel"] = "fixture-reader",
-                            ["paprika:OpenAiModel"] = "gpt-fixture",
+                            ["paprika:OpenAiModel"] = "gpt-6-luna",
                         }
                     )
             );
@@ -456,7 +456,7 @@ public sealed class ReviewedFieldEvidenceTests
                     {
                         Content = new StringContent(
                             """
-                            {"model":"gpt-fixture","answers":[{"name":"documentType","type":"choice","choice":"invoice","confidence":0.9},{"name":"startsDocument","probability":1}]}
+                            {"model":"gpt-6-luna","answers":[{"name":"documentType","type":"choice","choice":"invoice","confidence":0.9},{"type":"predicate","name":"startsDocument","probability":1}]}
                             """
                         ),
                     }

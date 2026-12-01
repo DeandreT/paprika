@@ -14,6 +14,12 @@ Keep this file, `COPYING`, `notices/`, and the notice files under `wwwroot/` wit
 
 ### Browser assets
 
+The API docs use **Swashbuckle.AspNetCore.SwaggerUI 11.0.1** (MIT, Copyright (c) 2016 Richard Morris), which embeds **Swagger UI 5.34.1** (Apache-2.0, terms in `notices/terms/Apache-2.0.txt`). Swagger UI's upstream notice:
+
+> swagger-ui
+>
+> Copyright 2020-2021 SmartBear Software Inc.
+
 The inspected production build credits Angular core/common/forms/platform-browser 22.2.6 and CDK/Material 22.2.7 (MIT), RxJS 7.8.2 (Apache-2.0), tslib 2.8.1 (0BSD) and pdfjs-dist 5.4.624 (Apache-2.0). The separate `assets/pdf.worker.min.mjs` copy is checked against the installed package byte for byte. Its worker source map includes qcms, JBIG2 and OpenJPEG JavaScript and credits for code from Glyph & Cog, Mozilla and Opera. The standalone wasm binaries, CMaps, ICC profiles and standard font assets in `pdfjs-dist` are not copied by `client/angular.json`; their license files are retained conservatively. Build-only Bun, Angular CLI and the .NET SDK are not copied from the builder stages into the final image.
 
 ### Managed packages and native libraries

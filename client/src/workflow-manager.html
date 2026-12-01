@@ -92,15 +92,17 @@
               <div>
                 <label>Page reader<select data-testid="workflow-page-reader" [ngModel]="workflow.pageReader || ''" (ngModelChange)="chooseReader($event)">
                   <option value="">{{ workflow.mode === 'simulation' ? 'Embedded PDF text (default)' : 'Automatic OCR (default)' }}</option>
-                  @if (reader()?.claudeModel?.providerAvailable === false) { <option value="claude" disabled>Claude vision · Unavailable</option> }
+                  @if (reader(); as selectedReader) {
+                    @if (selectedReader.picker && !selectedReader.provider) {
+                      <option [value]="selectedReader.id" disabled>{{ selectedReader.name }} · Unavailable</option>
+                    }
+                  }
                   @for (reader of availableReaders(); track reader.id) { <option [value]="reader.id">{{ pageReaderNames[reader.id] }}{{ reader.configured ? '' : ' · Not configured' }}</option> }
                 </select></label>
-                @if (reader()?.claudeModel; as selection) {
-                  <label>Claude vision model<select [ngModel]="selection.model" (ngModelChange)="chooseReaderModel($event)" [disabled]="!selection.models.length" aria-describedby="workflow-page-reader-status">
-                    @if (!selection.model) { <option value="" disabled>{{ selection.models.length ? 'Choose a model' : 'No approved models available' }}</option> }
-                    @if (selection.model && !selection.models.includes(selection.model)) { <option [value]="selection.model" disabled>{{ selection.model }} · Unavailable</option> }
-                    @for (model of selection.models; track model) { <option [value]="model">{{ model }}{{ model === selection.defaultModel ? ' · Default' : '' }}</option> }
-                  </select></label>
+                @if (reader(); as selectedReader) {
+                  @if (selectedReader.picker; as selection) {
+                    <ng-container [ngTemplateOutlet]="stagePicker" [ngTemplateOutletContext]="{ selection, label: selectedReader.name + ' model', item: 'model', stage: 'reader', statusId: 'workflow-page-reader-status' }" />
+                  }
                 }
               </div>
               @if (classifier(); as c) {
@@ -110,13 +112,9 @@
                     @if (c.id && !c.provider) { <option [value]="c.id" disabled>{{ c.name }} · Unavailable</option> }
                     @for (p of store.catalog().classifierProviders; track p.id) { <option [value]="p.id">{{ classifierNames[p.id] }} · {{ p.configured ? 'Configured' : 'Not configured' }}</option> }
                   </select></label>
-                  @if (c.claudeModel; as selection) {
+                  @if (c.picker; as selection) {
                     @if (!entry.classifierBindingNeedsRepair) {
-                      <label>Claude classifier model<select [ngModel]="selection.model" (ngModelChange)="chooseClassifierModel($event)" [disabled]="!selection.models.length" aria-describedby="workflow-classifier-status">
-                        @if (!selection.model) { <option value="" disabled>{{ selection.models.length ? 'Choose a model' : 'No approved models available' }}</option> }
-                        @if (selection.model && !selection.models.includes(selection.model)) { <option [value]="selection.model" disabled>{{ selection.model }} · Unavailable</option> }
-                        @for (model of selection.models; track model) { <option [value]="model">{{ model }}{{ model === selection.defaultModel ? ' · Default' : '' }}</option> }
-                      </select></label>
+                      <ng-container [ngTemplateOutlet]="stagePicker" [ngTemplateOutletContext]="{ selection, label: c.name + (c.isProcessor ? ' processor' : ' classifier model'), item: c.isProcessor ? 'processor' : 'model', stage: 'classifier', statusId: 'workflow-classifier-status' }" />
                     }
                   }
                 </div>
@@ -126,23 +124,27 @@
               <p class="small" role="status" id="workflow-classifier-status" data-testid="workflow-classifier-status">{{ entry.classifierBindingNeedsRepair ? 'Copied binding: ' + c.status : c.status }}</p>
               @if (entry.classifierBindingNeedsRepair) { <p class="small muted">{{ bindingIssue() }}</p> }
               @if (!locked()) {
-                @if (c.claudeModel; as selection) {
-                  @if (!entry.classifierBindingNeedsRepair && !selection.available && selection.models.includes(selection.model)) {
-                    <button mat-stroked-button (click)="chooseClassifierModel(selection.model)">Use current classifier configuration</button>
+                @if (c.picker; as selection) {
+                  @if (!c.isProcessor && !entry.classifierBindingNeedsRepair && !selection.available && selection.allowed) {
+                    <button mat-stroked-button (click)="chooseStageModel('classifier', selection.model)">Use current classifier configuration</button>
                   }
                 } @else if (c.provider && (!c.modelMatches || c.bindingUnavailable)) {
                   <button mat-stroked-button (click)="chooseClassifier(c.provider.id)">{{ c.modelMatches ? 'Use current classifier configuration' : 'Use configured model: ' + c.provider.model }}</button>
                 }
               }
-              <p class="small muted">This workflow keeps its selected classifier and model when other provider keys are added.</p>
+              @if (c.isProcessor) {
+                <p class="small muted">A custom classifier labels a document. A custom splitter labels and separates documents within a packet.</p>
+              } @else {
+                <p class="small muted">This workflow keeps its selected classifier and model when other provider keys are added.</p>
+              }
               @if (c.id === 'jev-image') { <p class="small muted">Jev classifies the original page image. The page reader separately supplies text for review and reference candidates.</p> }
             } @else { <p class="small muted">{{ workflow.pageReader ? 'Simulation · Local keyword rules' : 'Simulation · Local rules, no OCR' }} · {{ workflow.model }}</p> }
             @if (workflow.pageReader) {
               <p class="small" role="status" id="workflow-page-reader-status" data-testid="workflow-page-reader-status">{{ reader()?.text }}</p>
               @if (!locked()) {
-                @if (reader()?.claudeModel; as selection) {
-                  @if (!selection.available && selection.models.includes(selection.model)) {
-                    <button mat-stroked-button (click)="chooseReaderModel(selection.model)">Use current page reader configuration</button>
+                @if (reader()?.picker; as selection) {
+                  @if (workflow.pageReader === 'openai' && !selection.available && selection.allowed) {
+                    <button mat-stroked-button (click)="useCurrentPageReaderConfiguration()">Use current page reader configuration</button>
                   }
                 } @else if (reader()?.text?.includes('pinned reader model unavailable')) {
                   <button mat-stroked-button (click)="chooseReader(workflow.pageReader)">Use configured reader model</button>
@@ -199,13 +201,13 @@
             <button mat-stroked-button data-testid="catalog-new-version" (click)="action('versions')" [disabled]="busy() || dirty() || !!pendingPreview()">New version</button>
             @if (entry.status !== 'archived') { <button mat-stroked-button data-testid="catalog-archive" (click)="action('archive')" [disabled]="busy() || dirty() || !!pendingPreview() || (entry.kind === 'workflow' && refKey(entry) === refKey(store.catalog().defaultWorkflow))">Archive version</button> }
             @if (entry.kind === 'workflow' && entry.status === 'published') {
-              <button mat-stroked-button (click)="makeDefault()" [disabled]="busy() || refKey(entry) === refKey(store.catalog().defaultWorkflow) || claudeModelIssues().length > 0"
-                [attr.aria-describedby]="claudeModelIssues().length ? 'workflow-default-issues' : null">Set as default workflow</button>
+              <button mat-stroked-button (click)="makeDefault()" [disabled]="busy() || refKey(entry) === refKey(store.catalog().defaultWorkflow) || defaultWorkflowIssues().length > 0"
+                [attr.aria-describedby]="defaultWorkflowIssues().length ? 'workflow-default-issues' : null">Set as default workflow</button>
             }
           }
         </div>
-        @if (atFinish() && entry.kind === 'workflow' && entry.status === 'published' && claudeModelIssues().length) {
-          <p id="workflow-default-issues" class="small muted">This version can't be set as default. {{ claudeModelIssues().join('. ') }}.</p>
+        @if (atFinish() && entry.kind === 'workflow' && entry.status === 'published' && defaultWorkflowIssues().length) {
+          <p id="workflow-default-issues" class="small muted">This version can't be set as default. {{ defaultWorkflowIssues().join('. ') }}.</p>
         }
         @if (atFinish() && entry.status === 'draft' && publicationIssues().length) { <ul class="small muted" aria-label="Publication readiness">@for (issue of publicationIssues(); track issue) { <li>{{ issue }}</li> }</ul> }
         @if (!isNew() && atFinish()) { <details class="clone-options"><summary>Clone workflow or definition</summary><div class="clone-actions"><label>Clone name<input [(ngModel)]="cloneName" [disabled]="busy() || !!pendingPreview()" /></label><button mat-stroked-button data-testid="catalog-clone" (click)="action('clone')" [disabled]="busy() || dirty() || !!pendingPreview()">Clone definition</button></div></details> }
@@ -248,3 +250,13 @@
     </div>
   </div>
 </section>
+
+<ng-template #stagePicker let-selection="selection" let-label="label" let-item="item" let-stage="stage" let-statusId="statusId">
+  <label>{{ label }}<select [ngModel]="selection.model" (ngModelChange)="chooseStageModel(stage, $event)" [disabled]="!selection.models.length"
+    [attr.aria-describedby]="statusId">
+    @if (!selection.model) { <option value="" disabled>{{ selection.models.length ? 'Choose a ' + item : 'No approved ' + item + 's available' }}</option> }
+    @if (selection.model && !selection.allowed) { <option [value]="selection.model" disabled>{{ selection.model }} · Unavailable</option> }
+    @for (model of selection.models; track model) { <option [value]="model">{{ selection.modelLabels?.[model] || model }}{{ model === selection.defaultModel ? ' · Default' : '' }}</option> }
+  </select></label>
+  @if (selection.models.length === 1) { <p class="small muted">Only one {{ item }} is approved for this stage.</p> }
+</ng-template>

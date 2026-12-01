@@ -44,6 +44,7 @@ public sealed partial class Providers
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         using var response = await Send(
             packet,
+            ProviderRoute.Custom,
             () =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Post, endpoint);

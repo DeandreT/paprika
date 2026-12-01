@@ -16,7 +16,7 @@ async function catalogFixture(page: Page) {
     canUpload: true,
     defaultWorkflow: { id: local.id, version: 1 }, stats: [], policies: [], providerProfiles: [],
     liveModel: 'jev-test',
-    classifierProviders: [{ id: 'jev', model: 'jev-test', configured: false }, { id: 'openai', model: 'decision-test', configured: true }],
+    classifierProviders: [{ id: 'jev', model: 'jev-test', configured: false }, { id: 'openai', model: 'decision-test', models: ['decision-test'], configured: true }],
     entries: [local, workflow('jev', 'jev', 'jev-test'), workflow('openai', 'openai', 'decision-test'),
       { ...workflow('legacy', 'default', 'decision-test'), resolvedClassifierProvider: 'openai' },
       workflow('unresolved', 'default', 'decision-test'),
@@ -112,6 +112,7 @@ test('upload readiness checks the selected classifier, pinned model, OCR and sco
   await expect(status).toContainText('OCR provider needs configuration.');
   await expect(upload).toBeDisabled();
   catalog.classifierProviders[1].model = 'decision-next';
+  catalog.classifierProviders[1].models = ['decision-next'];
   config.ocrConfigured = true;
   await page.reload();
   await select.selectOption('openai@1');
@@ -120,7 +121,7 @@ test('upload readiness checks the selected classifier, pinned model, OCR and sco
 
   // A shared reader sees only the provider metadata exposed for readable workflows.
   catalog.entries = catalog.entries.filter(e => ['legacy', 'unresolved'].includes(e.id));
-  catalog.classifierProviders = [{ id: 'openai', model: 'decision-test', configured: true }];
+  catalog.classifierProviders = [{ id: 'openai', model: 'decision-test', models: ['decision-test'], configured: true }];
   catalog.defaultWorkflow = { id: 'legacy', version: 1 };
   catalog.canUpload = false;
   catalog.liveModel = '';
@@ -232,6 +233,10 @@ test('copied stale binding needs an explicit classifier and saved model before p
   await expect(page.getByTestId('workflow-classifier-status')).toContainText('previous-decision-model');
   await expect(page.getByTestId('catalog-publish')).toBeDisabled();
   await classifier.selectOption('openai');
+  const model = page.getByRole('combobox', { name: 'OpenAI Decisions classifier model', exact: true });
+  await expect(model).toHaveValue('previous-decision-model');
+  await expect(page.getByTestId('catalog-save')).toBeDisabled();
+  await model.selectOption('decision-test');
   await expect(page.getByTestId('workflow-classifier-status')).toContainText('decision-test · Configured');
   await expect(page.getByTestId('catalog-publish')).toBeDisabled();
   await page.getByTestId('catalog-save').click();
