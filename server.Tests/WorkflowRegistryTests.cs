@@ -572,7 +572,7 @@ public sealed class WorkflowRegistryTests
                 new ClassifierProviderInfo("jev", "approved-model", true),
                 new ClassifierProviderInfo("openai", "gpt-approved", false),
             },
-            catalog.ClassifierProviders
+            catalog.ClassifierProviders.Where(p => p.Id is "jev" or "openai")
         );
         Assert.Equal("approved-model", catalog.LiveModel);
         Assert.Contains("default", catalog.ProviderProfiles);

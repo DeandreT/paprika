@@ -6,7 +6,13 @@ public sealed record ConnectorImportRequest(
     bool TestRun = false
 );
 
-public sealed record ConnectorImportResult(string Name, string Status, string? PacketId);
+public sealed record ConnectorImportResult(
+    string Name,
+    string Status,
+    string? PacketId,
+    string? Error = null,
+    IntakeFileOutcome? File = null
+);
 
 public sealed record ConnectorDeliveryRequest(string PacketId, int Revision);
 

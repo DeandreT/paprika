@@ -142,16 +142,19 @@ internal sealed class ArtifactStorage
         return path;
     }
 
-    private static void ValidateSource(Packet p, Source s)
+    private static void ValidateSource(Packet p, PacketFile s)
     {
         CheckId(p.Id);
         if (s.Id.Length is 0 or > 64 || !s.Id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
             throw new InvalidDataException("Invalid source identifier.");
-        if (s.Extension is not (".pdf" or ".png" or ".jpg" or ".jpeg"))
+        if (
+            !PacketIntake.IsPreviewable(s.Extension)
+            && !(s is PacketAttachment && PacketIntake.IsSupported(s.Extension))
+        )
             throw new InvalidDataException("Invalid source type.");
     }
 
-    internal string SourcePath(Packet p, Source s)
+    internal string SourcePath(Packet p, PacketFile s)
     {
         ValidateSource(p, s);
         var path = LocalPath(p.Id, s.Id + s.Extension);
@@ -197,12 +200,12 @@ internal sealed class ArtifactStorage
         return path;
     }
 
-    private static string OriginalKey(Packet p, Source s) =>
+    private static string OriginalKey(Packet p, PacketFile s) =>
         $"packets/{p.Id}/originals/{s.Id}{s.Extension}";
 
     // The download endpoint always reads from the authoritative provider. Only consumers
     // requiring seekable filesystem paths (PDF/OCR tools) use the working copy.
-    internal byte[] OriginalBytes(Packet packet, Source source)
+    internal byte[] OriginalBytes(Packet packet, PacketFile source)
     {
         if (source.ArtifactProvider != "azureblob")
             return File.ReadAllBytes(SourcePath(packet, source));
@@ -220,8 +223,10 @@ internal sealed class ArtifactStorage
     {
         // The default provider writes its authoritative file during validated intake. Azure
         // publishes before committing the packet/envelope; the staged file becomes a cache.
-        foreach (var source in packet.Sources)
+        var files = packet.Attachments.Cast<PacketFile>().Concat(packet.Sources);
+        foreach (var group in files.GroupBy(file => file.Id))
         {
+            var source = group.First();
             var path = SourcePath(packet, source);
             using var file = new FileStream(
                 path,
@@ -233,7 +238,8 @@ internal sealed class ArtifactStorage
             Verify(Convert.ToHexStringLower(SHA256.HashData(file)), source.Sha256);
             if (!Remote)
             {
-                source.ArtifactProvider = "filesystem";
+                foreach (var fileEntry in group)
+                    fileEntry.ArtifactProvider = "filesystem";
                 continue;
             }
             file.Position = 0;
@@ -244,7 +250,8 @@ internal sealed class ArtifactStorage
                 Download(key, bytes);
                 Verify(Hash(bytes.ToArray()), source.Sha256);
             }
-            source.ArtifactProvider = "azureblob";
+            foreach (var fileEntry in group)
+                fileEntry.ArtifactProvider = "azureblob";
         }
     }
 

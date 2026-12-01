@@ -9,16 +9,40 @@ public static class Simulation
     public const string PromptVersion = "local-simulation-rules-1";
     private const string Notice =
         "Heuristic simulation only: no AI/OCR; illustrative rule scores are not calibrated probabilities. Manual review required.";
+    private const string TesseractNotice =
+        "Local Tesseract OCR and keyword rules; rule scores are not calibrated probabilities. Verify the text and document in review.";
+    private const string ConnectedReaderNotice =
+        "Keyword rules classified the page reader's text. Rule scores are not calibrated probabilities. Verify the text and document in review.";
 
     public static void Process(Packet packet, Store store, CancellationToken ct = default)
     {
-        packet.PromptVersion = packet.EffectiveWorkflow.LegacyRules
-            ? PromptVersion
-            : "workflow-simulation-1";
-        packet.TaxonomyVersion = packet.EffectiveWorkflow.LegacyRules
-            ? Contract.TaxonomyVersion
-            : $"{packet.EffectiveWorkflow.ReleaseId}@{packet.EffectiveWorkflow.ReleaseVersion}";
-        packet.Processing = new("simulating", Model);
+        if (packet.EffectiveWorkflow.PageReader is not null)
+            throw new InvalidOperationException(
+                "An explicit page reader must be run by the packet processor."
+            );
+        ReadPagesAsync(packet, store, null, true, ct).GetAwaiter().GetResult();
+    }
+
+    internal static async Task ReadPagesAsync(
+        Packet packet,
+        Store store,
+        Func<Source, int, CancellationToken, Task<string>>? reader,
+        bool localClassification,
+        CancellationToken ct,
+        Func<Source, int, Page?, CancellationToken, Task<AppliedPagePrediction>>? readAndClassify =
+            null
+    )
+    {
+        if (localClassification)
+        {
+            packet.PromptVersion = packet.EffectiveWorkflow.LegacyRules
+                ? PromptVersion
+                : "workflow-simulation-1";
+            packet.TaxonomyVersion = packet.EffectiveWorkflow.LegacyRules
+                ? Contract.TaxonomyVersion
+                : $"{packet.EffectiveWorkflow.ReleaseId}@{packet.EffectiveWorkflow.ReleaseVersion}";
+            packet.Processing = new(reader is null ? "simulating" : "reading", Model);
+        }
         var ordered = new List<Page>();
         foreach (var source in packet.Sources)
         {
@@ -35,7 +59,7 @@ public static class Simulation
                 );
             // Completed predictions are immutable: only missing pages are extracted/classified.
             string[]? texts = null;
-            if (cached.Count != source.PageCount)
+            if (reader is null && readAndClassify is null && cached.Count != source.PageCount)
             {
                 texts = Enumerable.Repeat("", source.PageCount).ToArray();
                 if (source.Extension == ".pdf")
@@ -65,10 +89,29 @@ public static class Simulation
                 var page = cached.SingleOrDefault(p => p.PageNumber == number);
                 if (page is null)
                 {
-                    page = Worker.MakePage(packet, source, number, texts![number - 1]);
-                    Predict(page, packet.EffectiveWorkflow);
+                    AppliedPagePrediction? prediction = null;
+                    if (readAndClassify is not null)
+                    {
+                        // Both outputs must validate before adding or saving a fresh page.
+                        prediction = await readAndClassify(
+                            source,
+                            number,
+                            ordered.LastOrDefault(),
+                            ct
+                        );
+                        page = prediction.Page;
+                    }
+                    else
+                    {
+                        var text = reader is null
+                            ? texts![number - 1]
+                            : await reader(source, number, ct);
+                        page = Worker.MakePage(packet, source, number, text);
+                        if (localClassification)
+                            Predict(page, packet.EffectiveWorkflow);
+                    }
                     packet.Pages.Add(page);
-                    store.Save(packet);
+                    store.Save(packet, prediction);
                 }
                 ordered.Add(page);
             }
@@ -126,7 +169,15 @@ public static class Simulation
             Match(@"\bcontinu(?:ation|ed)\b")
             || Match(@"\bpage\s+(?:[2-9]|[1-9]\d+)\s*(?:of|/)\s*\d+\b");
         page.StartProbability = page.PageNumber == 1 || first || !continuation ? 1 : 0;
-        page.ReviewReasons = [Notice];
+        page.ReviewReasons =
+        [
+            workflow.PageReader switch
+            {
+                null => Notice,
+                TesseractPageReader.Id => TesseractNotice,
+                _ => ConnectedReaderNotice,
+            },
+        ];
         page.ReviewReasons.Add(
             page.StartProbability == 0
                 ? "Explicit continuation/page numbering suggests continuation; verify boundary."
@@ -134,7 +185,9 @@ public static class Simulation
         );
         if (string.IsNullOrWhiteSpace(text))
             page.ReviewReasons.Add(
-                "No extractable text. No OCR in simulation; image/scanned or empty page needs manual review."
+                workflow.PageReader is null
+                    ? "No extractable text. No OCR in simulation; image/scanned or empty page needs manual review."
+                    : "The selected reader found no readable text. Verify the scan in review."
             );
         else if (page.PredictedType == "unknown")
             page.ReviewReasons.Add("No unique type rule matched; manual classification required.");

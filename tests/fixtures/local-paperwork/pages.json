@@ -1,0 +1,14 @@
+{
+  "mixed.pdf": [
+    "BILL OF LADING - CONTINUATION\nPage 2 of 2\nShipment ID: 000023\nDelivery terminal: EAST GATE\nTwo crates, 840 lb total\nReceiver: Paper Harbor Training Warehouse",
+    "FREIGHT INVOICE\nDocument number: I-1002\nOrder: 000099\nShipment ID: 000031\nFreight charge: USD 240.00\nBill to: Paper Harbor Training Warehouse",
+    "BILL OF LADING\nPage 1 of 2\nDocument number: B-1001\nShipment ID: 000023\nDelivery terminal: EAST GATE\nDock: E7\nCarrier: Illustration Freight",
+    "RATE CONFIRMATION\nDocument number: C-1004\nShipment ID: 000047\nAgreed rate: USD 350.00\nEquipment: Dry van\nCarrier: Illustration Freight"
+  ],
+  "sample.pdf": [
+    "PROOF OF DELIVERY\nDocument number: P-1005\nShipment ID: 000023\nDelivery terminal: WEST GATE\nReceived two crates in good condition\nSigned: Sample Receiver"
+  ],
+  "receipt.png": [
+    "WAREHOUSE RECEIPT\nDOCUMENT NUMBER: R-1006\nSHIPMENT ID: 000047\nRECEIVED TWO CRATES\nNO DAMAGE NOTED"
+  ]
+}

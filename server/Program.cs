@@ -6,11 +6,18 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Host.UsePacketMessaging();
 var hosting = new HostingPolicy(builder.Configuration);
 builder.WebHost.UseUrls(hosting.ListenUrl);
-builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 26 * 1024 * 1024);
-builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = 26 * 1024 * 1024);
+builder.WebHost.ConfigureKestrel(o =>
+    o.Limits.MaxRequestBodySize = PacketIntake.MaximumRequestBytes
+);
+builder.Services.Configure<FormOptions>(o =>
+    o.MultipartBodyLengthLimit = PacketIntake.MaximumRequestBytes
+);
 builder.Services.AddSingleton<Store>();
+builder.Services.AddSingleton<IPacketOfficeRenderer, LibreOfficePacketRenderer>();
+builder.Services.AddSingleton<PacketIntake>();
 builder.Services.AddSingleton<Settings>();
 builder.Services.AddSingleton<Providers>();
+builder.Services.AddSingleton<TesseractPageReader>();
 builder.Services.AddSingleton<ExtractionAi>();
 builder.Services.AddSingleton<JobCoordinator>();
 builder.Services.AddDeliverySimulation();
@@ -198,7 +205,7 @@ api.MapPost("/packets/demo", (Store store) => Results.Ok(Public(Worker.Demo(stor
     .WithName("CreateDemoPacket")
     .WithSummary("Queue a synthetic packet without provider calls")
     .Produces<PacketResponse>();
-api.MapPost("/packets", async (HttpRequest request, Settings settings, Store store) =>
+api.MapPost("/packets", async (HttpRequest request, Settings settings, PacketIntake intake) =>
     {
         string? key = null;
         if (request.Headers.TryGetValue("Idempotency-Key", out var keys))
@@ -213,11 +220,70 @@ api.MapPost("/packets", async (HttpRequest request, Settings settings, Store sto
                 );
             key = value;
         }
-        if (!request.HasFormContentType)
+        if (
+            !request.HasFormContentType
+            || !Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(
+                request.ContentType,
+                out var mediaType
+            )
+            || !mediaType.MediaType.Equals(
+                "multipart/form-data",
+                StringComparison.OrdinalIgnoreCase
+            )
+        )
             return Results.BadRequest(
                 new { error = "Upload multipart files using the files field." }
             );
-        var form = await request.ReadFormAsync();
+        var ct = request.HttpContext.RequestAborted;
+        IFormCollection form;
+        try
+        {
+            if (request.ContentLength > PacketIntake.MaximumRequestBytes)
+                throw new BadHttpRequestException("Upload limit exceeded.", 413);
+            using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readDeadline.CancelAfter(TimeSpan.FromMinutes(2));
+            form = await request.ReadFormAsync(readDeadline.Token);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == 413)
+        {
+            return Results.Json(
+                new IntakeError(
+                    "The request exceeds the 26 MiB multipart request limit. No files were checked.",
+                    "Reduce the request size and resubmit the entire packet.",
+                    []
+                ),
+                statusCode: 413
+            );
+        }
+        catch (InvalidDataException)
+        {
+            return Results.BadRequest(
+                new IntakeError(
+                    "The multipart request is malformed or exceeds a form limit. No files were checked.",
+                    "Resubmit the entire packet using valid multipart data.",
+                    []
+                )
+            );
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return Results.Json(
+                new IntakeError(
+                    "The multipart request exceeded the two-minute upload time limit. No files were checked.",
+                    "Retry the same files with the same key.",
+                    []
+                ),
+                statusCode: 503
+            );
+        }
+        var files = form
+            .Files.Select(f => new IntakeFile(
+                PacketIntake.FileName(f.FileName),
+                f.Length,
+                f.OpenReadStream,
+                f.Name == "files"
+            ))
+            .ToArray();
         WorkflowSelection selection;
         try
         {
@@ -225,83 +291,60 @@ api.MapPost("/packets", async (HttpRequest request, Settings settings, Store sto
         }
         catch (WorkflowException ex)
         {
-            return Results.Json(new ApiError(ex.Message), statusCode: ex.Code);
-        }
-        var files = form.Files.Where(f => f.Name == "files").ToArray();
-        if (
-            files.Length == 0
-            || files.Length > 50
-            || files.Any(f => f.Length == 0)
-            || files.Sum(f => f.Length) > 25L * 1024 * 1024
-        )
-            return Results.BadRequest(
-                new { error = "Upload 1–50 nonempty files, totaling at most 25 MB." }
+            return Results.Json(
+                new IntakeError(
+                    ex.Message,
+                    "Correct the workflow selection and resubmit the entire packet.",
+                    files.Select((f, index) => new IntakeFileOutcome(index + 1, f.Name)).ToArray()
+                ),
+                statusCode: ex.Code
             );
-        var p = new Packet
+        }
+        var packet = new Packet
         {
             Name =
-                Path.GetFileName(files[0].FileName)
+                (files.FirstOrDefault()?.Name ?? "")
                 + (files.Length > 1 ? $" + {files.Length - 1} files" : ""),
             Mode = settings.Mode,
         };
-        Directory.CreateDirectory(Path.Combine(store.Root, p.Id));
-        try
-        {
-            foreach (var f in files)
-            {
-                string name = Path.GetFileName(f.FileName.Replace('\\', '/'));
-                string extension = Path.GetExtension(name).ToLowerInvariant();
-                if (extension is not (".pdf" or ".png" or ".jpg" or ".jpeg"))
-                    throw new InvalidDataException();
-                var source = new Source { Name = name, Extension = extension };
-                await using (
-                    var output = new FileStream(
-                        store.SourcePath(p, source),
-                        FileMode.CreateNew,
-                        FileAccess.Write,
-                        FileShare.None
-                    )
-                )
-                {
-                    await f.CopyToAsync(output);
-                }
-                source.PageCount = Pdfs.Validate(store.SourcePath(p, source), extension);
-                source.Sha256 = Pdfs.SourceHash(store.SourcePath(p, source));
-                p.Sources.Add(source);
-            }
-            if (p.Sources.Sum(s => s.PageCount) > 250)
-                throw new InvalidDataException();
-            var accepted = store.Accept(p, key, selection);
-            if (accepted.Packet?.Id != p.Id)
-                Directory.Delete(Path.Combine(store.Root, p.Id), true);
-            return accepted.Packet is { } saved
-                ? Results.Ok(Public(saved))
-                : Results.Json(new ApiError(accepted.Error!), statusCode: accepted.Code);
-        }
-        catch (Exception ex)
-        {
-            if (store.Get(p.Id) is null && Directory.Exists(Path.Combine(store.Root, p.Id)))
-                Directory.Delete(Path.Combine(store.Root, p.Id), true);
-            if (ex is WorkflowException)
-                throw;
-            return Results.BadRequest(
-                new
-                {
-                    error = "Files must be valid, unencrypted PDF, PNG or JPG, with 1–250 total pages and supported image dimensions.",
-                }
-            );
-        }
+        var accepted = await intake.SubmitAsync(packet, files, key, selection, ct);
+        return accepted.Packet is { } saved
+            ? Results.Ok(Public(saved))
+            : Results.Json(accepted.Error, statusCode: accepted.Code);
     })
     .DisableAntiforgery()
     .WithName("UploadPacket")
     .WithSummary("Upload and queue a simulation or live paperwork packet")
     .Accepts<UploadRequest>("multipart/form-data")
     .Produces<PacketResponse>()
-    .Produces<ApiError>(400)
-    .Produces<ApiError>(404)
-    .Produces<ApiError>(409)
-    .Produces<ApiError>(413)
+    .Produces<IntakeError>(400)
+    .Produces<IntakeError>(404)
+    .Produces<IntakeError>(409)
+    .Produces<IntakeError>(413)
+    .Produces<IntakeError>(503)
     .Produces(415);
+api.MapGet(
+        "/packets/{id}/attachments/{attachmentId}",
+        (string id, string attachmentId, Store store) =>
+        {
+            var packet = store.Get(id);
+            var attachment = packet?.Attachments.SingleOrDefault(a => a.Id == attachmentId);
+            return packet is null || attachment is null
+                ? Results.NotFound(new ApiError("Attachment not found."))
+                : Results.File(
+                    store.PacketArtifacts.OriginalBytes(packet, attachment),
+                    "application/octet-stream",
+                    attachment.Name,
+                    enableRangeProcessing: true
+                );
+        }
+    )
+    .WithName("GetPacketAttachment")
+    .WithSummary("Download unchanged bytes for a submitted packet attachment")
+    .Produces(200, contentType: "application/octet-stream")
+    .Produces(206, contentType: "application/octet-stream")
+    .Produces<ApiError>(404)
+    .Produces(416);
 api.MapPut(
         "/packets/{id}/review",
         (
@@ -351,7 +394,7 @@ api.MapGet("/packets/{id}/sources/{sourceId}", (string id, string sourceId, Stor
             );
     })
     .WithName("GetSource")
-    .WithSummary("Read an original source PDF or image")
+    .WithSummary("Read a reviewable source PDF or image")
     .Produces(
         200,
         contentType: "application/pdf",

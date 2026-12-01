@@ -12,7 +12,7 @@ When a workflow has an extraction definition, its approved packet ZIP includes `
 | `documents` | One entry per approved document, in packet order. Join `documentId` to `documents[].id` in `manifest.json` for the PDF filename and page order. `type` is the workflow's document type ID. |
 | `documents[].fields` | Configured fields in definition order; empty for a document outside the definition's document-type scope. |
 | `fields[].name`, `kind`, `value`, `status` | `kind` is `text`, `number`, `date`, or `boolean`. Non-null values are normalized strings. `corrected` identifies a reviewer correction and has `value: null` if the reviewer cleared an optional field. `extracted` identifies an extracted value; `missing` has `value: null` for an optional field that wasn't found. |
-| `fields[].evidence` | Source references (`pageId`, `sourceId`, `pageNumber`, `offset`, `length`). Page numbers are one-based in the original source. Offsets and lengths are UTF-16 code units in paprika's extracted page text, not image coordinates. A correction can retain the original printed span or have no span. |
+| `fields[].evidence` | Source references (`pageId`, `sourceId`, `pageNumber`, `offset`, `length`). Page numbers are one-based in the reviewable source. Join `pageId` to `manifest.json` for its original attachment, archive entry or worksheet. Offsets and lengths are UTF-16 code units in paprika's extracted page text, not image coordinates. A correction can retain the original printed span or have no span. |
 
 There are no extraction-history rows, table cells, or raw evidence excerpts in this projection. A packet without configured extraction has no `fields.json`. An unapproved revision or a revision that fails required field coverage cannot be exported as approved.
 

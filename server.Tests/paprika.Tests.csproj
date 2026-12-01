@@ -27,5 +27,19 @@
             Include="../tests/fixtures/receiving/expected.json"
             LogicalName="receiving-expected.json"
         />
+        <EmbeddedResource
+            Include="../tests/fixtures/local-paperwork/pages.json;../tests/fixtures/local-paperwork/source-labels.json;../tests/fixtures/local-paperwork/receipt.png"
+            LogicalName="local-paperwork/%(Filename)%(Extension)"
+        />
+        <EmbeddedResource
+            Include="../tests/fixtures/local-paperwork/order-only/pages.json;../tests/fixtures/local-paperwork/order-only/source-labels.json"
+            LogicalName="local-paperwork/order-only/%(Filename)%(Extension)"
+        />
+    </ItemGroup>
+    <ItemGroup>
+        <EmbeddedResource
+            Include="../tests/fixtures/tesseract/*.png"
+            LogicalName="tesseract/%(Filename)%(Extension)"
+        />
     </ItemGroup>
 </Project>

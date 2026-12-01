@@ -174,6 +174,332 @@ public sealed class OpenAiProviderTests : IDisposable
         Assert.Equal("predicate", questions[1].GetProperty("type").GetString());
     }
 
+    [Theory]
+    [InlineData(
+        """{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"private provider text"}]}]}""",
+        "refused"
+    )]
+    [InlineData("""{"status":"completed","output":[{"type":"reasoning"}]}""", "invalid or missing")]
+    [InlineData("""{"status":"completed"}""", "invalid or missing")]
+    [InlineData(
+        """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":null}]}]}""",
+        "invalid or missing"
+    )]
+    [InlineData(
+        """{"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"incomplete private text"}]}]}""",
+        "did not complete"
+    )]
+    [InlineData("{", "invalid or missing")]
+    public async Task ExplicitOpenAiInvalidReadDoesNotCheckpointAndRetryUsesOnlySelectedStages(
+        string badResponse,
+        string failure
+    )
+    {
+        var config = Config;
+        config["paprika:JevApiKey"] = "test-jev";
+        config["paprika:AzureEndpoint"] = "https://not-selected.example.test";
+        config["paprika:AzureKey"] = "test-azure";
+        var store = new Store(config);
+        var workflow = Publish(store, "openai", "jev");
+        var (packet, source) = StageImage(store);
+        Assert.Equal(200, store.Accept(packet, null, workflow).Code);
+
+        bool corrected = false;
+        var calls = new List<string>();
+        var providers = new Providers(
+            new(config),
+            store,
+            new Fake(request =>
+            {
+                var host = request.RequestUri!.Host;
+                calls.Add(host);
+                return host switch
+                {
+                    "openai.example.test" => new(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            corrected
+                                ? """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"PROOF OF DELIVERY\nShipment ID: 000047"}]}]}"""
+                                : badResponse
+                        ),
+                    },
+                    "api.typesafe.ai" => Json(
+                        new
+                        {
+                            answers = new
+                            {
+                                documentType = new { choice = "pod", confidence = 0.91 },
+                                startsDocument = new { noul = 1 },
+                            },
+                        }
+                    ),
+                    _ => throw new InvalidOperationException(
+                        "An unselected reader or classifier was requested."
+                    ),
+                };
+            })
+        );
+        using var processor = new PacketProcessor(store, providers, new());
+        await processor.Process(packet.Id, default);
+        var failed = store.Get(packet.Id)!;
+        Assert.Equal("failed", failed.Status);
+        Assert.Contains(failure, failed.Error);
+        Assert.DoesNotContain("private", failed.Error);
+        Assert.Empty(failed.Pages);
+        Assert.Null(Assert.Single(failed.Sources).OcrJson);
+        Assert.Equal("openai.example.test", Assert.Single(calls));
+
+        corrected = true;
+        Assert.Equal(200, store.Retry(packet.Id).Code);
+        await processor.Process(packet.Id, default);
+        var review = store.Get(packet.Id)!;
+        Assert.Equal("review", review.Status);
+        var page = Assert.Single(review.Pages);
+        Assert.Equal(source.Id, page.SourceId);
+        Assert.Equal(1, page.PageNumber);
+        Assert.Equal("pod", page.PredictedType);
+        Assert.Contains("000047", page.Text);
+        Assert.Equal(["openai.example.test", "openai.example.test", "api.typesafe.ai"], calls);
+    }
+
+    [Fact]
+    public async Task ExplicitOpenAiBlankTranscriptionSurvivesCanonicalEndpointAndKeyRotation()
+    {
+        var config = Config;
+        config["paprika:OpenAiBaseUrl"] = "https://OPENAI.EXAMPLE.TEST:443/v1/";
+        var store = new Store(config);
+        var workflow = Publish(store, "openai", "local");
+        var (packet, _) = StageImage(store);
+        Assert.Equal(200, store.Accept(packet, null, workflow).Code);
+
+        config["paprika:OpenAiBaseUrl"] = "https://openai.example.test/v1";
+        config["OPENAI_API_KEY"] = "test-rotated-key";
+        int calls = 0;
+        var providers = new Providers(
+            new(config),
+            store,
+            new Fake(request =>
+            {
+                calls++;
+                Assert.Equal(
+                    "https://openai.example.test/v1/responses",
+                    request.RequestUri!.AbsoluteUri
+                );
+                Assert.Equal("test-rotated-key", request.Headers.Authorization?.Parameter);
+                return new(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":""}]}]}"""
+                    ),
+                };
+            })
+        );
+        using var processor = new PacketProcessor(store, providers, new());
+        await processor.Process(packet.Id, default);
+        var review = store.Get(packet.Id)!;
+        Assert.Equal("review", review.Status);
+        var page = Assert.Single(review.Pages);
+        Assert.Empty(page.Text);
+        Assert.Equal("unknown", page.PredictedType);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData("openai", "paprika:OpenAiBaseUrl")]
+    [InlineData("azure", "paprika:AzureEndpoint")]
+    public async Task ChangedExplicitServicePathCannotSendQueuedRetriedOrReprocessedPages(
+        string reader,
+        string endpointSetting
+    )
+    {
+        var config = Config;
+        config["paprika:AzureKey"] = "test-azure";
+        config[endpointSetting] = "https://service.example.test/original";
+        var store = new Store(config);
+        var workflow = Publish(store, reader, "local");
+        var (packet, _) = StageImage(store);
+        Assert.Equal(200, store.Accept(packet, null, workflow).Code);
+        var originalHash = packet.Workflow!.PageReaderDestinationHash;
+        Assert.NotNull(originalHash);
+        Assert.DoesNotContain(
+            "service.example.test",
+            JsonSerializer.Serialize(packet.Workflow, Contract.Json)
+        );
+
+        config[endpointSetting] = "https://service.example.test/different";
+        int calls = 0;
+        var settings = new Settings(config);
+        using var processor = new PacketProcessor(
+            store,
+            new Providers(
+                settings,
+                store,
+                new Fake(_ =>
+                {
+                    calls++;
+                    throw new InvalidOperationException(
+                        "A changed destination must never be contacted."
+                    );
+                })
+            ),
+            new()
+        );
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            await processor.Process(packet.Id, default);
+            var failed = store.Get(packet.Id)!;
+            Assert.Equal("failed", failed.Status);
+            Assert.Contains("pinned " + reader + " page reader destination", failed.Error);
+            Assert.Equal(originalHash, failed.Workflow!.PageReaderDestinationHash);
+            if (attempt == 0)
+            {
+                Assert.Empty(failed.Pages);
+                var retry = store.Retry(packet.Id);
+                Assert.Equal(200, retry.Code);
+                var checkpoint = retry.Packet!;
+                checkpoint.Pages.Add(
+                    Worker.MakePage(checkpoint, checkpoint.Sources[0], 1, "Previously read text.")
+                );
+                store.Save(checkpoint);
+            }
+            else
+                Assert.Equal("Previously read text.", Assert.Single(failed.Pages).Text);
+        }
+        var rerun = store.Reprocess(packet.Id, packet.Revision, settings);
+        Assert.Equal(503, rerun.Code);
+        Assert.Null(rerun.Packet);
+        var (newPacket, _) = StageImage(store);
+        Assert.Equal(503, store.Accept(newPacket, null, workflow).Code);
+        Assert.Equal(0, calls);
+
+        var draft = store.Workflows.NewVersion("workflow", workflow.WorkflowId!, 1, 2);
+        var edited = store.Workflows.Edit("workflow", draft.Id, draft.Version, draft);
+        var published = store.Workflows.Publish(
+            "workflow",
+            edited.Id,
+            edited.Version,
+            edited.Revision
+        );
+        Assert.NotEqual(originalHash, published.Workflow!.PageReaderDestinationHash);
+    }
+
+    [Fact]
+    public async Task AutomaticOpenAiRefusalStopsClassificationAndLegacyBlankSucceedsOnRetry()
+    {
+        var config = Config;
+        config["paprika:JevApiKey"] = "test-jev";
+        var store = new Store(config);
+        var workflow = Publish(store, null, "jev");
+        var (packet, source) = StageImage(store);
+        Assert.Equal(200, store.Accept(packet, null, workflow).Code);
+        Assert.Null(packet.Workflow!.PageReader);
+        var calls = new List<string>();
+        bool recovered = false;
+        var providers = new Providers(
+            new(config),
+            store,
+            new Fake(request =>
+            {
+                var host = request.RequestUri!.Host;
+                calls.Add(host);
+                if (host == "openai.example.test")
+                {
+                    return new(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            recovered
+                                ? """{"output":[{"type":"message","content":[{"type":"output_text","text":""}]}]}"""
+                                : """{"output":[{"type":"message","content":[{"type":"refusal","refusal":"private provider text"}]}]}"""
+                        ),
+                    };
+                }
+                Assert.Equal("api.typesafe.ai", host);
+                Assert.True(recovered, "Classification must wait for a successful read.");
+                using var body = JsonDocument.Parse(
+                    request.Content!.ReadAsStringAsync().GetAwaiter().GetResult()
+                );
+                Assert.Equal(
+                    "",
+                    body.RootElement.GetProperty("state").GetProperty("currentPage").GetString()
+                );
+                return Json(
+                    new
+                    {
+                        answers = new
+                        {
+                            documentType = new { choice = "unknown", confidence = .9 },
+                            startsDocument = new { noul = 1 },
+                        },
+                    }
+                );
+            })
+        );
+        using var processor = new PacketProcessor(store, providers, new());
+        await processor.Process(packet.Id, default);
+        var failed = store.Get(packet.Id)!;
+        Assert.Equal("failed", failed.Status);
+        Assert.Contains("refused", failed.Error);
+        Assert.DoesNotContain("private", failed.Error);
+        Assert.Empty(failed.Pages);
+        Assert.Null(Assert.Single(failed.Sources).OcrJson);
+        Assert.Equal("openai.example.test", Assert.Single(calls));
+
+        recovered = true;
+        Assert.Equal(200, store.Retry(packet.Id).Code);
+        await processor.Process(packet.Id, default);
+        var review = store.Get(packet.Id)!;
+        Assert.Equal("review", review.Status);
+        var page = Assert.Single(review.Pages);
+        Assert.Equal(source.Id, page.SourceId);
+        Assert.Empty(page.Text);
+        Assert.Equal("unknown", page.PredictedType);
+        Assert.Equal(["openai.example.test", "openai.example.test", "api.typesafe.ai"], calls);
+    }
+
+    private static WorkflowSelection Publish(Store store, string? reader, string classifier)
+    {
+        var baseline = store
+            .Workflows.Catalog()
+            .Entries.Single(e => e.Kind == "workflow" && e.Id == "general-logistics");
+        var config = baseline.Workflow! with
+        {
+            Mode = "live",
+            ProviderProfile = classifier,
+            Model =
+                classifier == "local"
+                    ? Simulation.Model
+                    : new Settings(store.Configuration).ClassifierModel(classifier),
+            PageReader = reader,
+        };
+        var draft = store.Workflows.Create(
+            new("workflow", "bound-reader", "Bound reader", "", Workflow: config)
+        );
+        var published = store.Workflows.Publish(
+            "workflow",
+            draft.Id,
+            draft.Version,
+            draft.Revision
+        );
+        return new(published.Id, published.Version);
+    }
+
+    private static (Packet Packet, Source Source) StageImage(Store store)
+    {
+        var packet = new Packet { Name = "scan.png" };
+        var source = new Source
+        {
+            Name = "scan.png",
+            Extension = ".png",
+            PageCount = 1,
+        };
+        packet.Sources.Add(source);
+        Directory.CreateDirectory(Path.Combine(store.Root, packet.Id));
+        var path = store.SourcePath(packet, source);
+        File.WriteAllBytes(path, UploadWorkflowTests.MakePng());
+        source.Sha256 = Pdfs.SourceHash(path);
+        return (packet, source);
+    }
+
     private static HttpResponseMessage Json(object value) =>
         new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(value)) };
 

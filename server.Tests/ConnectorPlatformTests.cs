@@ -24,7 +24,12 @@ public sealed class ConnectorPlatformTests : IDisposable
         Pdfs.Synthetic(Path.Combine(intake, "synthetic.pdf"), ["Synthetic BOL 123"]);
         fixture.SetConnector("input", "folderIntake", intake);
         fixture.SetConnector("output", "folderExport", output);
-        var importer = new ConnectorIntake(fixture.Store, fixture.Catalog);
+        var intakeService = new PacketIntake(
+            fixture.Store,
+            new LibreOfficePacketRenderer(new ConfigurationBuilder().Build()),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<PacketIntake>.Instance
+        );
+        var importer = new ConnectorIntake(fixture.Catalog, intakeService);
         var imported = Assert.Single(await importer.ImportAsync("input", new(), default));
         Assert.Equal("imported", imported.Status);
         var duplicate = Assert.Single(await importer.ImportAsync("input", new(), default));

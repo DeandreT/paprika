@@ -1,0 +1,19 @@
+{
+  "language": "en",
+  "attachments": [
+    {"path": "order-only.pdf", "pageCount": 1, "sha256": "2a1fde4b7bbc7f2215ee55295942a0997455db9c4b9cb976f02dfd77fd78e328"}
+  ],
+  "documents": [
+    {
+      "type": "invoice",
+      "pages": [{"sourceOrdinal": 1, "pageNumber": 1}],
+      "businessReference": null,
+      "recordId": null,
+      "identifiers": {"order": ["000099"], "shipment": []},
+      "fields": {
+        "document_number": {"kind": "text", "value": "I-1903"},
+        "dock": {"kind": "text", "value": null}
+      }
+    }
+  ]
+}

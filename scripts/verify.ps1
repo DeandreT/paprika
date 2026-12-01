@@ -15,13 +15,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Field review tests failed.' }
     Push-Location client
     try {
-        & bun --bun run build
+        & bun run build
         if ($LASTEXITCODE -ne 0) { throw 'Angular build failed.' }
     } finally { Pop-Location }
     if ($Browser) {
         Push-Location tests
         try {
-            & bun --bun run test
+            & bun run test
             if ($LASTEXITCODE -ne 0) { throw 'Browser/API tests failed.' }
         } finally { Pop-Location }
     }

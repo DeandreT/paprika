@@ -240,6 +240,7 @@ class PreviewCanvas {
 export class PagePreviewComponent {
   url = input.required<string>();
   name = input.required<string>();
+  renderedPdf = input(false);
   pageNumber = input(1);
   width = input(900);
   thumbnail = input(false);
@@ -261,7 +262,7 @@ export class PagePreviewComponent {
 
       let finish: () => void;
       let active = true;
-      const pdf = /\.pdf(?:$|[?#])/i.test(name) || /\.pdf(?:$|[?#])/i.test(url);
+      const pdf = this.renderedPdf() || /\.pdf(?:$|[?#])/i.test(name) || /\.pdf(?:$|[?#])/i.test(url);
       const page: Page = {
         url, number, pdf, width: thumb ? 160 : pdf ? this.width() : 0,
         label: `${name}, page ${number}`,

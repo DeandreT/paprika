@@ -5,8 +5,9 @@
   "license": "GPL-3.0-only",
   "packageManager": "bun@1.4.5",
   "scripts": {
-    "start": "ng serve --host localhost --port 4200 --proxy-config proxy.conf.json",
-    "build": "ng build"
+    "start": "bun ./node_modules/@angular/cli/bin/ng.js serve --host localhost --port 4200 --proxy-config proxy.conf.json",
+    "build": "bun ./node_modules/@angular/cli/bin/ng.js build",
+    "typecheck": "bun ./node_modules/typescript/bin/tsc --noEmit --project tsconfig.app.json"
   },
   "dependencies": {
     "@angular/common": "22.2.6",

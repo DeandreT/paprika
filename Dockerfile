@@ -4,7 +4,7 @@ COPY client/package.json client/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY client/angular.json client/tsconfig*.json ./
 COPY client/src/ ./src/
-RUN bun --bun run build --configuration production && test -s dist/client/browser/assets/pdf.worker.min.mjs
+RUN bun run build --configuration production && test -s dist/client/browser/assets/pdf.worker.min.mjs
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:bef136a371963aaa46ec97882845ef6f54dec15728bb4b128b1c2a400ffbc9b4 AS api
 WORKDIR /src/server

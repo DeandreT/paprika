@@ -24,9 +24,9 @@ Copy the **entire release folder** to the target Windows machine. Install PowerS
 ./run-published.ps1
 ```
 
-Open **http://127.0.0.1:5080** and choose **Try demo packet**, or upload a PDF, PNG or JPEG. Health is at `/api/health` and OpenAPI at `/openapi/v1.json`. Press Ctrl+C to stop. To launch the same package from a source checkout, use `./scripts/run-published.ps1 -PackageDirectory ./artifacts/publish-platform`.
+Open **http://127.0.0.1:5080** and choose **Try demo packet**, or upload PDF, PNG, JPEG, ZIP, DOCX or XLSX files. See [Office intake](office-intake.md) to configure the separate LibreOffice dependency. Health is at `/api/health` and OpenAPI at `/openapi/v1.json`. Press Ctrl+C to stop. To launch the same package from a source checkout, use `./scripts/run-published.ps1 -PackageDirectory ./artifacts/publish-platform`.
 
-The default Simulation workflow reads embedded text locally without credentials. For Live processing, inject provider secrets only into the runtime process, select a published Live workflow and use approved inputs. In the source documentation, `docs/providers.md` lists provider settings and data sent to each service.
+The default Simulation workflow reads embedded text locally without credentials. [Configure Tesseract](tesseract-ocr.md) to read scans locally. For Live processing, inject any selected provider secrets only into the runtime process, select a published Live workflow and use approved inputs. [Provider configuration](providers.md) lists settings and the data sent to each service.
 
 ## Preserve packet data on upgrade
 

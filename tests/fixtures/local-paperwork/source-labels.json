@@ -1,0 +1,73 @@
+{
+  "language": "en",
+  "attachments": [
+    {"path": "mixed.pdf", "pageCount": 4, "sha256": "22058fb31cd957ce232cad9953844bf18de34fc4100698087412e4bc90c8f4e6"},
+    {"path": "2/sample.pdf", "pageCount": 1, "sha256": "ffa79769c6134ee6ca92fcaa678665c05b376feedbd1a94ec054edc5a6e4995e"},
+    {"path": "3/sample.pdf", "pageCount": 1, "sha256": "ffa79769c6134ee6ca92fcaa678665c05b376feedbd1a94ec054edc5a6e4995e"},
+    {"path": "receipt.png", "pageCount": 1, "sha256": "a7417ea3e494e772f0f55dd28fc44360a654b4c551479c5109d2cc1a71632c90"}
+  ],
+  "documents": [
+    {
+      "type": "bol",
+      "pages": [{"sourceOrdinal": 1, "pageNumber": 3}, {"sourceOrdinal": 1, "pageNumber": 1}],
+      "businessReference": "000023",
+      "recordId": "shipment-23-east",
+      "recordLabel": "EAST GATE",
+      "fields": {
+        "document_number": {"kind": "text", "value": "B-1001"},
+        "dock": {"kind": "text", "value": "E7"}
+      }
+    },
+    {
+      "type": "invoice",
+      "pages": [{"sourceOrdinal": 1, "pageNumber": 2}],
+      "businessReference": "000031",
+      "recordId": "shipment-31",
+      "fields": {
+        "document_number": {"kind": "text", "value": "I-1002"},
+        "dock": {"kind": "text", "value": null}
+      }
+    },
+    {
+      "type": "rate_confirmation",
+      "pages": [{"sourceOrdinal": 1, "pageNumber": 4}],
+      "businessReference": "000047",
+      "recordId": "shipment-47",
+      "fields": {
+        "document_number": {"kind": "text", "value": "C-1004"},
+        "dock": {"kind": "text", "value": null}
+      }
+    },
+    {
+      "type": "pod",
+      "pages": [{"sourceOrdinal": 2, "pageNumber": 1}],
+      "businessReference": "000023",
+      "recordId": "shipment-23-west",
+      "recordLabel": "WEST GATE",
+      "fields": {
+        "document_number": {"kind": "text", "value": "P-1005"},
+        "dock": {"kind": "text", "value": null}
+      }
+    },
+    {
+      "type": "pod",
+      "pages": [{"sourceOrdinal": 3, "pageNumber": 1}],
+      "businessReference": "000023",
+      "recordId": "shipment-23-west",
+      "recordLabel": "WEST GATE",
+      "fields": {
+        "document_number": {"kind": "text", "value": "P-1005"},
+        "dock": {"kind": "text", "value": null}
+      }
+    },
+    {
+      "type": "receipt",
+      "pages": [{"sourceOrdinal": 4, "pageNumber": 1}],
+      "businessReference": "000047",
+      "recordId": "shipment-47",
+      "fields": {
+        "document_number": {"kind": "text", "value": "R-1006"}
+      }
+    }
+  ]
+}

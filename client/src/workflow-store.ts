@@ -1,15 +1,31 @@
 import { Injectable, computed, inject, signal } from "@angular/core";
 import { HttpClient, HttpErrorResponse } from "@angular/common/http";
 import { firstValueFrom } from "rxjs";
-import { CatalogEntry, ClassifierId, ClassifierProvider, LegacyClassifierId, VersionRef, WorkflowCatalog, WorkflowConfig, SplitPolicy } from "./models";
+import { CatalogEntry, ClassifierId, ClassifierProvider, LegacyClassifierId, PageReaderId, PageReaderInfo, VersionRef, WorkflowCatalog, WorkflowConfig, SplitPolicy } from "./models";
 
 export const splitPolicy = (mode: SplitPolicy["mode"] = "classifier"): SplitPolicy => ({ mode, pageCount: 1, pattern: "" });
 export const refKey = (ref: VersionRef | null | undefined) => ref ? `${ref.id}@${ref.version}` : "";
-export const classifierNames: Record<ClassifierId, string> = { jev: "Jev", openai: "OpenAI Decisions", custom: "Self-hosted classifier" };
+export const classifierNames: Record<ClassifierId, string> = { jev: "Jev", openai: "OpenAI Decisions", custom: "Self-hosted classifier", claude: "Claude", local: "Local keyword rules", "jev-image": "Jev (page image)" };
+export const pageReaderNames: Record<PageReaderId, string> = { tesseract: "Tesseract (English, local)", azure: "Azure Document Intelligence", openai: "OpenAI vision", claude: "Claude vision" };
 type Binding = Pick<WorkflowConfig, "providerProfile" | "model" | "mode">;
 type BindingProjection = Pick<CatalogEntry, "resolvedClassifierProvider" | "classifierBindingUnavailable">;
 const isLegacyClassifierId = (id: unknown): id is LegacyClassifierId => id === "jev" || id === "openai";
-const isClassifierId = (id: unknown): id is ClassifierId => id === "custom" || isLegacyClassifierId(id);
+const isClassifierId = (id: unknown): id is ClassifierId =>
+  isLegacyClassifierId(id) || id === "custom" || id === "claude" || id === "local" || id === "jev-image";
+const isPageReaderId = (id: unknown): id is PageReaderId =>
+  id === "tesseract" || id === "azure" || id === "openai" || id === "claude";
+
+export function pageReaderInfo(workflow: WorkflowConfig, readers: PageReaderInfo[], automaticReady: boolean) {
+  if (!workflow.pageReader) return workflow.mode === "simulation"
+    ? { ready: true, text: "Local PDF text. Scanned pages and images go to review." }
+    : { ready: automaticReady, text: automaticReady ? "OCR configured (automatic)" : "OCR provider needs configuration." };
+  const reader = readers.find(candidate => candidate.id === workflow.pageReader);
+  const name = pageReaderNames[workflow.pageReader];
+  if (!reader?.configured) return { ready: false, text: reader?.reason || `${name} needs server configuration.` };
+  if ((reader.model || undefined) !== workflow.pageReaderModel)
+    return { ready: false, text: `${name}: pinned reader model unavailable.` };
+  return { ready: true, text: `${name}${reader.model ? " · " + reader.model : ""}` };
+}
 
 export function classifierInfo(workflow: Binding, providers: ClassifierProvider[], projection: BindingProjection) {
   // The server resolves legacy models; a self-hosted classifier always needs an explicit pin.
@@ -45,6 +61,8 @@ export function normalizeEntry(entry: CatalogEntry): CatalogEntry {
     mode: value.workflow?.mode ?? "simulation",
     providerProfile: value.workflow?.providerProfile ?? "default",
     model: value.workflow?.model ?? "",
+    ...(value.workflow?.pageReader ? { pageReader: value.workflow.pageReader } : {}),
+    ...(value.workflow?.pageReaderModel ? { pageReaderModel: value.workflow.pageReaderModel } : {}),
     instructions: value.workflow?.instructions ?? "",
     defaultSplit: { ...splitPolicy(), ...value.workflow?.defaultSplit },
     identifierKinds: Array.isArray(value.workflow?.identifierKinds) ? value.workflow.identifierKinds : [],
@@ -56,7 +74,7 @@ export function normalizeEntry(entry: CatalogEntry): CatalogEntry {
 @Injectable({ providedIn: "root" })
 export class WorkflowStore {
   private http = inject(HttpClient);
-  private readonly empty: WorkflowCatalog = { entries: [], defaultWorkflow: null, policies: [], providerProfiles: [], classifierProviders: [], stats: [], liveModel: "", canUpload: false };
+  private readonly empty: WorkflowCatalog = { entries: [], defaultWorkflow: null, policies: [], providerProfiles: [], classifierProviders: [], pageReaders: [], stats: [], liveModel: "", canUpload: false };
   catalog = signal(this.empty);
   clear() { this.catalog.set(this.empty); }
   loading = signal(false);
@@ -76,6 +94,7 @@ export class WorkflowStore {
         policies: Array.isArray(result?.policies) ? result.policies : [],
         providerProfiles: Array.isArray(result?.providerProfiles) ? result.providerProfiles : [],
         classifierProviders: Array.isArray(result?.classifierProviders) ? result.classifierProviders.filter(p => p && isClassifierId(p.id)) : [],
+        pageReaders: Array.isArray(result?.pageReaders) ? result.pageReaders.filter(p => p && isPageReaderId(p.id)) : [],
         stats: Array.isArray(result?.stats) ? result.stats.filter(Boolean) : [],
       });
     } catch (error) { this.clear(); this.error.set(apiError(error, "Could not load workflows. Retry catalog loading.")); }

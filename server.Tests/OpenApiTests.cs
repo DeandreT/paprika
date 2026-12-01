@@ -90,6 +90,8 @@ public sealed class OpenApiTests
             Assert.Equal("string", digest.GetProperty("type").GetString());
             Assert.Equal("^[0-9a-f]{64}$", digest.GetProperty("pattern").GetString());
             Assert.False(packet.TryGetProperty("sources", out _));
+            Assert.True(packet.TryGetProperty("reviewSources", out _));
+            Assert.True(packet.TryGetProperty("attachments", out _));
             Assert.DoesNotContain("ocrJson", schemas.GetRawText());
             Assert.DoesNotContain("operationUrl", schemas.GetRawText());
             var upload = paths

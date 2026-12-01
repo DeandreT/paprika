@@ -4,7 +4,7 @@ The Angular 22 app is in `client/`; the ASP.NET Core API, processing jobs and pr
 
 ## Run in separate terminals
 
-Use the .NET 10 SDK and Bun 1.4.5. The [Windows launcher](../README.md#first-run-on-windows) starts both processes. On Linux, or when the API needs a different environment from the frontend, use two terminals. On Arch Linux, install `aspnet-runtime` and `aspnet-targeting-pack` alongside `dotnet-sdk`.
+Use the .NET 10 SDK and Bun 1.4.5 (`bun --version`). Bun installs the frozen dependencies and runs the Angular, TypeScript and Playwright entry points directly, so those tools' `node` shebangs don't select a separate runtime. The [Windows launcher](../README.md#first-run-on-windows) starts both processes. On Linux, or when the API needs a different environment from the frontend, use two terminals. On Arch Linux, install `aspnet-runtime` and `aspnet-targeting-pack` alongside `dotnet-sdk`.
 
 Start the API from the repository root:
 
@@ -17,7 +17,7 @@ In a second terminal, from the repository root:
 ```sh
 cd client
 bun install --frozen-lockfile
-bun --bun run start --host 127.0.0.1
+bun run start --host 127.0.0.1
 ```
 
 Open **http://127.0.0.1:4200**. Angular proxies `/api` to port 5080. Stop each process with Ctrl+C. For Live processing, configure [provider credentials](providers.md) only for the backend.
@@ -32,17 +32,18 @@ dotnet csharpier check .   # Use dotnet csharpier format . to apply fixes.
 dotnet test server.Tests
 python -m unittest discover -s tests -p 'test_*.py'
 cd client
-bun --bun run build
+bun run typecheck
+bun run build
 ```
 
 For browser/API tests, install Chromium once from `tests/`:
 
 ```sh
 bun install --frozen-lockfile
-bun --bun run playwright install chromium
+bun run playwright install chromium
 ```
 
-With both servers running, run `bun --bun run test` from `tests/`, or `./scripts/verify.ps1 -Browser` from the repository root. These tests create packets in the running API. For isolation, set `paprika__DataDirectory` to a fresh local directory **before** starting the API. See [data-directory selection](recovery.md#existing-data) for defaults.
+With both servers running, run `bun run test` from `tests/`, or `./scripts/verify.ps1 -Browser` from the repository root. These tests create packets in the running API. For isolation, set `paprika__DataDirectory` to a fresh local directory **before** starting the API. See [data-directory selection](recovery.md#existing-data) for defaults.
 
 ## Check a release
 

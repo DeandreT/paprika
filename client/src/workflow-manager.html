@@ -89,6 +89,10 @@
                 @for (release of releases(); track release.id + '@' + release.version) { <option [value]="refKey(release)">{{ release.name }} · v{{ release.version }} · {{ release.status }}</option> }
               </select></label>
               <label>Workflow mode<select [ngModel]="workflow.mode" (ngModelChange)="chooseMode($event)"><option value="simulation">Simulation</option><option value="live">Live</option></select></label>
+              <label>Page reader<select data-testid="workflow-page-reader" [ngModel]="workflow.pageReader || ''" (ngModelChange)="chooseReader($event)">
+                <option value="">{{ workflow.mode === 'simulation' ? 'Embedded PDF text (default)' : 'Automatic OCR (default)' }}</option>
+                @for (reader of availableReaders(); track reader.id) { <option [value]="reader.id">{{ pageReaderNames[reader.id] }}{{ reader.configured ? '' : ' · Not configured' }}</option> }
+              </select></label>
               @if (classifier(); as c) {
                 <label>Classifier<select data-testid="workflow-classifier" [ngModel]="entry.classifierBindingNeedsRepair ? '' : c.id || ''" (ngModelChange)="chooseClassifier($event)">
                   <option value="" disabled>{{ workflow.model && !entry.classifierBindingNeedsRepair ? 'Unresolved classifier' : 'Choose a classifier' }}</option>
@@ -104,7 +108,14 @@
                 <button mat-stroked-button (click)="chooseClassifier(c.provider.id)">{{ c.modelMatches ? 'Use current classifier configuration' : 'Use configured model: ' + c.provider.model }}</button>
               }
               <p class="small muted">This workflow keeps its selected classifier and model when other provider keys are added.</p>
-            } @else { <p class="small muted">Simulation · Local rules, no OCR · {{ workflow.model }}</p> }
+              @if (c.id === 'jev-image') { <p class="small muted">Jev classifies the original page image. The page reader separately supplies text for review and reference candidates.</p> }
+            } @else { <p class="small muted">{{ workflow.pageReader ? 'Simulation · Local keyword rules' : 'Simulation · Local rules, no OCR' }} · {{ workflow.model }}</p> }
+            @if (workflow.pageReader) {
+              <p class="small" role="status" data-testid="workflow-page-reader-status">{{ reader()?.text }}</p>
+              @if (!locked() && reader()?.text?.includes('pinned reader model unavailable')) {
+                <button mat-stroked-button (click)="chooseReader(workflow.pageReader)">Use configured reader model</button>
+              }
+            }
             @if (guided()) {
               <p class="small muted">{{ selectedTypes().length }} document types</p>
               <ul class="wizard-type-list">@for (type of selectedTypes(); track type.id) { <li>{{ type.name }}</li> }</ul>
@@ -132,7 +143,7 @@
         @if (guided() && atFinish() && entry.workflow; as workflow) {
           <section class="wizard-summary" aria-label="Workflow summary">
             <div><h4>Basics</h4><p>{{ entry.name || 'Unnamed workflow' }}</p>@if (entry.description) { <p class="small muted">{{ entry.description }}</p> }<button mat-button (click)="goToStep(0)" [disabled]="busy() || !!pendingPreview()">Edit basics</button></div>
-            <div><h4>Documents</h4><p>{{ selectedRelease()?.name || 'No release selected' }} · {{ workflow.mode }}</p><p class="small">{{ classifier()?.status || 'Simulation · Local rules, no OCR' }}</p><button mat-button (click)="goToStep(1)" [disabled]="busy() || !!pendingPreview()">Edit documents</button></div>
+            <div><h4>Documents</h4><p>{{ selectedRelease()?.name || 'No release selected' }} · {{ workflow.mode }}</p><p class="small">{{ classifier()?.status || (workflow.pageReader ? 'Simulation · Local keyword rules' : 'Simulation · Local rules, no OCR') }}</p>@if (workflow.pageReader) { <p class="small">{{ reader()?.text }}</p> }<button mat-button (click)="goToStep(1)" [disabled]="busy() || !!pendingPreview()">Edit documents</button></div>
             <div><h4>Review rules</h4><p>Split: {{ workflow.defaultSplit.mode }}</p><p class="small">Required identifiers: {{ workflow.requiredIdentifierKinds.join(', ') || 'None' }}</p><button mat-button (click)="goToStep(2)" [disabled]="busy() || !!pendingPreview()">Edit review rules</button></div>
             <div><h4>Additional tools</h4><p>{{ configuredTools().join(', ') || 'None configured' }}</p><button mat-button (click)="setAdvanced(true)" [disabled]="busy() || !!pendingPreview()">Advanced settings</button></div>
           </section>
@@ -165,7 +176,7 @@
             <h3>Processing stages</h3>
             <ol class="stage-list">
               <li><strong>Intake</strong><span>PDF, PNG, JPG · {{ config()?.maxUploadMb ?? 25 }} MB · exact workflow snapshot</span></li>
-              <li><strong>Text extraction</strong><span>{{ workflow.mode === 'simulation' ? 'Local PDF text. Scanned pages and images go to review.' : config()?.ocrConfigured ? 'OCR provider configured.' : 'OCR provider needs configuration.' }}</span></li>
+              <li><strong>Text extraction</strong><span>{{ reader()?.text }}</span></li>
               <li><strong>Classification</strong><span>{{ selectedRelease()?.name || 'Choose a release' }} · {{ selectedTypes().length }} pinned types · {{ classifier()?.status || 'Local keyword rules' }}</span></li>
               <li><strong>Document splitting</strong><span>Default: {{ workflow.defaultSplit.mode }}. Type overrides apply within source files.</span></li>
               <li><strong>Identifier extraction</strong><span>{{ workflow.identifierKinds.join(', ') || 'No candidate kinds selected' }} · Required: {{ workflow.requiredIdentifierKinds.join(', ') || 'None' }}</span></li>

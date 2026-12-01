@@ -46,7 +46,7 @@ try {
     $env:PAPRIKA_BENCHMARK_PYTHON = $Python
     Push-Location "$root/tests"
     try {
-        & bun --bun run test --config benchmark.config.ts
+        & bun run test --config benchmark.config.ts
         if ($LASTEXITCODE -ne 0) { throw 'Synthetic benchmark invariants failed.' }
     } finally { Pop-Location }
     Write-Host "Synthetic benchmark report: $ReportPath"

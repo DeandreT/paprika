@@ -11,12 +11,12 @@ import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { MatMenuModule } from "@angular/material/menu";
 import { CdkDragDrop, DragDropModule } from "@angular/cdk/drag-drop";
 import { firstValueFrom } from "rxjs";
-import { Config, Packet, Document, PacketRevision, VersionRef } from "./models";
+import { Config, Packet, Document, IntakeError, Page, PacketRevision, VersionRef } from "./models";
 import { PagePreviewComponent } from "./pdf-preview";
 import { signalPreviewIntent, cancelPreviewIntent } from "./preview-backend";
 import { DeliveryComponent } from "./delivery";
 import { OperationsComponent } from "./operations";
-import { WorkflowStore, classifierInfo, refKey, splitPolicy } from "./workflow-store";
+import { WorkflowStore, classifierInfo, pageReaderInfo, pageReaderNames, refKey, splitPolicy } from "./workflow-store";
 import { WorkflowManagerComponent } from "./workflow-manager";
 import { QualityPanelComponent } from "./quality-panel";
 import { ReferencePanelComponent, type ReferenceResult } from "./reference-panel";
@@ -63,6 +63,21 @@ export class AppComponent {
   classificationStage = signal<"upload" | "review" | "approve" | "export">("upload");
   private uploadInput = viewChild<ElementRef<HTMLInputElement>>("filePicker");
   chooseUpload() { this.uploadInput()?.nativeElement.click(); }
+  originalAttachment(page: Page) {
+    return this.packet()?.attachments?.find(a => a.id === page.origin?.source.attachmentId);
+  }
+  sourceDescription(page: Page) {
+    const origin = page.origin;
+    if (!origin) return `${page.sourceName} · Source page ${page.pageNumber}`;
+    const source = origin.source;
+    const parts = [`File ${source.attachmentOccurrence}: ${source.attachmentName}`];
+    if (source.archiveMember) parts.push(`Entry ${source.archiveMember.occurrence}: ${source.archiveMember.path}`);
+    if (source.worksheetOrdinal) parts.push(`Worksheet ${source.worksheetOrdinal}: ${source.worksheetName}`);
+    parts.push(origin.renderedPageNumber
+      ? `Rendered page ${origin.renderedPageNumber}`
+      : `Source page ${origin.originalPageNumber}`);
+    return parts.join(" · ");
+  }
   showClassification(advanced: boolean) {
     if (this.busy()) return;
     this.managerOpen.set(false);
@@ -193,6 +208,7 @@ export class AppComponent {
   ];
   pendingUpload = signal<{ files: File[]; key: string; workflow: VersionRef; workflowLabel: string } | null>(null);
   uploadUncertain = signal(false);
+  uploadFailure = signal<IntakeError | null>(null);
   identifierCandidates = computed(() => {
     const pages = this.selectedDoc()?.pageIds ?? [];
     return (this.packet()?.identifierCandidates ?? []).filter((candidate) =>
@@ -249,13 +265,17 @@ export class AppComponent {
     const entry = this.selectedWorkflow(), config = this.config();
     if (this.workflows.loading() || this.loading()) return { ready: false, text: "Checking workflow readiness…" };
     if (!entry?.workflow || !config || this.workflows.error()) return { ready: false, text: "Workflow unavailable for upload." };
-    const { classifierProviders, canUpload } = this.workflows.catalog();
+    const { classifierProviders, pageReaders, canUpload } = this.workflows.catalog();
     const classifier = entry.workflow.mode === "live" ? classifierInfo(entry.workflow, classifierProviders, entry) : null;
-    const ready = canUpload && (!classifier || (classifier.ready && config.ocrConfigured));
-    const details = classifier ? `${classifier.status} · OCR ${config.ocrConfigured ? "configured" : "not configured"}` : "Simulation · Local rules, no OCR";
-    const status = !canUpload ? "Administrator access required to upload." : ready ? "Ready to upload." : "Live upload unavailable.";
+    const reader = pageReaderInfo(entry.workflow, pageReaders, config.ocrConfigured);
+    const ready = canUpload && (classifier?.ready ?? true) && reader.ready;
+    const details = classifier ? `${classifier.status} · ${reader.text}`
+      : entry.workflow.pageReader ? `Simulation · Local keyword rules · ${reader.text}` : "Simulation · Local rules, no OCR";
+    const status = !canUpload ? "Administrator access required to upload." : ready ? "Ready to upload." : "Workflow unavailable for upload.";
     return { ready, text: `${details}. ${status}` };
   });
+  readonly pageReaderNames = pageReaderNames;
+  readonly localClassification = computed(() => this.packet()?.mode === "simulation" || this.packet()?.workflow?.providerProfile === "local");
   uploadReady = computed(() => this.uploadCheck().ready);
   editable = computed(
     () =>
@@ -431,10 +451,6 @@ export class AppComponent {
       this.error.set("Retry the pending upload before submitting another packet.");
       return;
     }
-    if (files.some((f) => !/\.(pdf|png|jpe?g)$/i.test(f.name))) {
-      this.error.set("Choose PDF, PNG, or JPG files.");
-      return;
-    }
     if (
       files.reduce((n, f) => n + f.size, 0) >
       Math.min(this.config()?.maxUploadMb ?? 25, 25) * 1024 * 1024
@@ -453,18 +469,27 @@ export class AppComponent {
     await this.submitUpload();
   }
   async retryUpload() {
-    if (!this.uploadUncertain() || !this.mayDiscard()) return;
+    if (!this.pendingUpload() || !this.mayDiscard()) return;
     await this.submitUpload();
+  }
+  chooseDifferentFiles() {
+    if (this.busy() || this.uploadUncertain() || this.uploadFailure()?.accepted !== false) return;
+    this.pendingUpload.set(null);
+    this.uploadFailure.set(null);
+    this.uploadUncertain.set(false);
+    this.chooseUpload();
   }
   private async submitUpload() {
     const submission = this.pendingUpload();
     if (!submission || this.busy()) return;
+    const earlierAttemptUnconfirmed = this.uploadUncertain();
     const data = new FormData();
     submission.files.forEach((f) => data.append("files", f));
     data.append("workflowId", submission.workflow.id);
     data.append("workflowVersion", String(submission.workflow.version));
     this.packetBusy.set(true);
     this.error.set("");
+    this.uploadFailure.set(null);
     this.notice.set("");
     clearTimeout(this.timer);
     try {
@@ -478,16 +503,24 @@ export class AppComponent {
       this.pendingUpload.set(null);
       this.uploadUncertain.set(false);
     } catch (e) {
-      const uncertain =
-        e instanceof HttpErrorResponse && (e.status === 0 || e.status >= 500);
-      this.uploadUncertain.set(uncertain);
-      if (!uncertain) this.pendingUpload.set(null);
-      this.fail(
-        e,
-        uncertain
-          ? "The upload result is uncertain. Retry upload to safely check or submit the same files without duplicate processing."
-          : "Upload failed. Check the service configuration and file sizes, then choose files again.",
-      );
+      const body = e instanceof HttpErrorResponse ? e.error as IntakeError | null : null;
+      const confirmedRejection = body?.accepted === false && Array.isArray(body.files);
+      const recoverable = e instanceof HttpErrorResponse && (e.status === 0 || e.status >= 500);
+      // A rejection before replay lookup only describes this attempt. It cannot rule
+      // out a previous successful upload whose response never reached this client.
+      const unconfirmed = earlierAttemptUnconfirmed || (recoverable && !confirmedRejection);
+      this.uploadUncertain.set(unconfirmed);
+      if (!unconfirmed && !recoverable) this.pendingUpload.set(null);
+      if (confirmedRejection && !unconfirmed) {
+        this.uploadFailure.set(body);
+      } else {
+        this.fail(
+          e,
+          unconfirmed
+            ? "The upload result is uncertain. Retry upload to safely check or submit the same files without duplicate processing."
+            : "Upload failed. Check the service configuration and file sizes, then choose files again.",
+        );
+      }
     } finally {
       this.packetBusy.set(false);
       this.poll();

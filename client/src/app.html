@@ -10,10 +10,11 @@
   <button mat-menu-item data-testid="platform-toggle" (click)="togglePlatform()" [disabled]="busy()" [attr.aria-expanded]="platformOpen() && !managerOpen() && classificationAdvanced()" aria-controls="platform-tools">{{ platformOpen() && !managerOpen() && classificationAdvanced() ? 'Close platform tools' : 'Platform tools / sign in' }}</button>
   <button mat-menu-item data-testid="theme-toggle" (click)="theme.toggle()" [attr.aria-label]="theme.dark() ? 'Switch to light mode' : 'Switch to dark mode'">{{ theme.dark() ? 'Light mode' : 'Dark mode' }}</button>
 </mat-menu>
-<input #filePicker data-testid="upload-input" type="file" accept=".pdf,.png,.jpg,.jpeg" multiple hidden (change)="upload($event)" />
-@if (uploadUncertain() && pendingUpload(); as submission) {
+<input #filePicker data-testid="upload-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.zip,.docx,.xlsx" multiple hidden (change)="upload($event)" />
+@if ((uploadUncertain() || uploadFailure()?.accepted === false) && pendingUpload(); as submission) {
 <div class="alert upload-recovery" role="status">
-  Upload confirmation is pending for {{ submission.files.length }} file(s).
+  @if (uploadFailure()) { Intake is unavailable for {{ submission.files.length }} file(s). }
+  @else { Upload confirmation is pending for {{ submission.files.length }} file(s). }
   Retry uses the same files, original workflow selection ({{ submission.workflowLabel }}), and submission key. The intake selector applies to your next upload.
   <button
     mat-stroked-button
@@ -23,7 +24,31 @@
   >
     Retry upload
   </button>
+  @if (!uploadUncertain() && uploadFailure()?.accepted === false) {
+    <button mat-button (click)="chooseDifferentFiles()" [disabled]="busy()">Choose different files</button>
+  }
 </div>
+}
+@if (uploadFailure(); as failure) {
+  <section class="alert error" role="alert" data-testid="upload-failure">
+    <strong>{{ failure.error }}</strong>
+    <p>{{ failure.retry }}</p>
+    @if (failure.files.length) {
+      <ol>
+        @for (file of failure.files; track file.occurrence) {
+          <li>File {{ file.occurrence }}: {{ file.name || 'Unnamed file' }} · {{ file.reason || 'Not checked.' }}
+            @if (file.entries.length) {
+              <ul>
+                @for (member of file.entries; track member.occurrence) {
+                  <li>Entry {{ member.occurrence }}: {{ member.name }} · {{ member.reason || (member.status === 'directory' ? 'Directory.' : 'Not checked.') }}</li>
+                }
+              </ul>
+            }
+          </li>
+        }
+      </ol>
+    }
+  </section>
 }
 @if (workflows.error()) { <div class="alert error" role="alert">{{ workflows.error() }} <button mat-button (click)="workflows.load()" [disabled]="workflows.loading()">Retry workflow loading</button></div> }
 @if (config()) { <app-workflow-manager id="workflow-manager" [hidden]="!managerOpen()" [config]="config()" [reviewBusy]="busy()" [reviewDirty]="dirty()" (dirtyChanged)="catalogDirty.set($event)" (packetCreated)="previewCreated($event)" /> }
@@ -159,7 +184,7 @@
     </p>
     <div class="setup">
       <span class="small muted"
-        >PDF, PNG, JPG · {{ config()?.maxUploadMb ?? 25 }} MB per upload</span
+         >PDF, PNG, JPG, ZIP, DOCX, XLSX · {{ config()?.maxUploadMb ?? 25 }} MB per upload</span
       >
     </div>
   </aside>
@@ -180,7 +205,9 @@
     @if (p.workflow; as workflow) {
       <details class="workflow-context" data-testid="packet-workflow">
         <summary>{{ workflow.name }} · v{{ workflow.version }} @if (p.testRun) { <span class="badge test-badge" data-testid="test-run-badge">Test preview</span> }</summary>
-        <p class="small">Workflow {{ workflow.id }} · Release {{ workflow.releaseId }} v{{ workflow.releaseVersion }} · {{ workflow.mode }} · Provider {{ workflow.providerProfile }} · Model {{ workflow.model || 'Server default' }}</p>
+        <p class="small">Workflow {{ workflow.id }} · Release {{ workflow.releaseId }} v{{ workflow.releaseVersion }} · {{ workflow.mode }} · Classifier {{ workflow.providerProfile }} · Model {{ workflow.model || 'Server default' }}
+          @if (workflow.pageReader; as reader) { · Reader {{ pageReaderNames[reader] }} {{ workflow.pageReaderBinding?.version || workflow.pageReaderModel }} }
+        </p>
         <p class="small snapshot-hash">Snapshot: {{ workflow.hash }}</p>
         <p class="small">Required identifiers: {{ workflow.requiredIdentifierKinds.join(', ') || 'None' }} · Manual approval required</p>
         <ul class="small">@for (type of workflow.types; track type.id) { <li>{{ type.name }} v{{ type.version }} · {{ type.split.mode }} split policy</li> }</ul>
@@ -222,7 +249,7 @@
     </div>
     } @else if (p.mode === "simulation") {
     <div class="demo-banner">
-      Simulation · Local rules, no OCR
+      {{ p.workflow?.pageReader === 'tesseract' ? 'Simulation · Local Tesseract OCR and keyword rules' : 'Simulation · Local rules, no OCR' }}
     </div>
     }
     <button
@@ -288,7 +315,7 @@
       <h3>Preparing your review</h3>
       <p>{{ p.processing?.stage || "Waiting to process your packet…" }}</p>
       <p class="small muted">
-        {{ p.mode === 'simulation' ? 'Local text extraction and rule results
+        {{ p.mode === 'simulation' && !p.workflow?.pageReader ? 'Local text extraction and rule results
         will appear here automatically. Images and scanned PDFs need manual
         review.' : 'OCR and classification results will appear here
         automatically.' }}
@@ -403,7 +430,8 @@
           <div class="thumb-image">
             <app-page-preview
               [url]="pg.previewUrl"
-              [name]="pg.sourceName"
+             [name]="pg.sourceName"
+             [renderedPdf]="!!pg.origin?.source.renderer"
               [pageNumber]="pg.pageNumber"
               [thumbnail]="true"
             />
@@ -414,7 +442,7 @@
             @if (pg.reviewReasons.length) {
             <span class="review-dot" title="Needs review">!</span>
             }</span
-          ><span class="thumb-source" [title]="pg.sourceName"
+           ><span class="thumb-source" [title]="sourceDescription(pg)"
             >{{ pg.sourceName }}</span
           >
         </button>
@@ -503,7 +531,7 @@
         </div>
       </div>
       <h2>Select a packet to review</h2>
-      <p>Or upload a PDF, PNG, or JPG.</p>
+      <p>Or upload PDF, PNG, JPG, ZIP, DOCX or XLSX files.</p>
       <button
         mat-flat-button
         (click)="filePicker.click()"
@@ -520,17 +548,21 @@
       <h2>Page inspection</h2>
       <span class="badge">Source p. {{ pg.pageNumber }}</span>
     </div>
-    <p class="source-name">{{ pg.sourceName }}</p>
+    <p class="source-name" data-testid="page-origin">{{ sourceDescription(pg) }}</p>
     <div class="large-preview">
       <app-page-preview
         [url]="pg.previewUrl"
-        [name]="pg.sourceName"
+         [name]="pg.sourceName"
+         [renderedPdf]="!!pg.origin?.source.renderer"
         [pageNumber]="pg.pageNumber"
       />
     </div>
     <a class="source-link" [href]="pg.previewUrl" target="_blank" rel="noopener"
-      >Open original source ↗</a
-    >
+       >{{ pg.origin?.source.archiveMember || pg.origin?.source.renderer ? 'Open review source ↗' : 'Open original source ↗' }}</a
+     >
+    @if ((pg.origin?.source.archiveMember || pg.origin?.source.renderer) && originalAttachment(pg); as attachment) {
+      <a class="source-link" [href]="attachment.downloadUrl">Download original attachment</a>
+    }
     <div class="inspection-section">
       <p class="eyebrow">CLASSIFICATION</p>
       <dl>
@@ -544,22 +576,22 @@
       <dl>
         <div>
           <dt>
-            {{ packet()?.mode === 'simulation' ? 'Rule match score' : 'Model
+            {{ localClassification() ? 'Rule match score' : 'Model
             confidence' }}
           </dt>
-          <dd>{{ pg.confidence | percent: "1.0-1" }}</dd>
+          <dd>{{ packet()?.workflow?.providerProfile === 'claude' ? 'Not provided' : (pg.confidence | percent: "1.0-1") }}</dd>
         </div>
         <div>
           <dt>
-            {{ packet()?.mode === 'simulation' ? 'Rule-based start score' :
+            {{ localClassification() ? 'Rule-based start score' : packet()?.workflow?.providerProfile === 'claude' ? 'Document boundary' :
             'Document start probability' }}
           </dt>
-          <dd>{{ pg.startProbability | percent: "1.0-1" }}</dd>
+          <dd>{{ packet()?.workflow?.providerProfile === 'claude' ? (pg.startProbability === 1 ? 'Start' : pg.startProbability === 0 ? 'Continuation' : 'Uncertain') : (pg.startProbability | percent: "1.0-1") }}</dd>
         </div>
       </dl>
       @if (packet()?.mode === "demo") {
       <p class="small muted">Synthetic sample scores.</p>
-      } @else if (packet()?.mode === 'simulation') {
+      } @else if (localClassification()) {
       <p class="small muted">
         Rule scores, not model confidence.
       </p>
@@ -618,7 +650,7 @@
     </div>
     <details class="ocr">
       <summary>
-        {{ packet()?.mode === 'simulation' ? 'Extracted text' : 'Extracted OCR
+        {{ packet()?.mode === 'simulation' && !packet()?.workflow?.pageReader ? 'Extracted text' : 'Extracted OCR
         text' }}
       </summary>
       <pre>{{ pg.text || "No text was extracted for this page." }}</pre>

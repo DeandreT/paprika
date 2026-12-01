@@ -94,6 +94,15 @@ test('guided upload retries keep one submission and rejected approval stays on t
       id = (await response.json()).id;
       return route.abort('failed');
     }
+    if (keys.length === 2) {
+      // Storage could not even stage the retry, so this response has not
+      // reconciled the accepted packet from the first request.
+      return route.fulfill({ status: 503, json: {
+        error: 'Local intake or artifact storage is temporarily unavailable.',
+        retry: 'Retry the same files with the same key when intake is available.',
+        accepted: false, files: [],
+      } });
+    }
     return route.continue();
   });
   await page.goto('/');
@@ -102,9 +111,13 @@ test('guided upload retries keep one submission and rejected approval stays on t
   await expect(page.getByTestId('upload-retry')).toBeVisible();
   await expect(page.getByTestId('workflow-select')).toBeDisabled();
   await page.getByTestId('upload-retry').click();
+  await expect(page.getByRole('alert')).toContainText('Local intake or artifact storage');
+  await expect(page.getByRole('button', { name: 'Choose different files' })).toHaveCount(0);
+  await expect(page.getByTestId('workflow-select')).toBeDisabled();
+  await page.getByTestId('upload-retry').click();
   await expect(page.getByTestId('guided-document-type')).toBeVisible();
-  expect(keys).toHaveLength(2);
-  expect(keys[0]).toBe(keys[1]);
+  expect(keys).toHaveLength(3);
+  expect(new Set(keys).size).toBe(1);
   await page.getByLabel('Business reference', { exact: true }).fill('KEEP-THIS-EDIT');
   await page.getByTestId('finish-classification-review').click();
   await page.route(`**/api/packets/${id}/review`, route => route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'Required extraction is incomplete.' }) }));
@@ -125,4 +138,34 @@ test('guided upload retries keep one submission and rejected approval stays on t
   await page.getByLabel('Search packets', { exact: true }).fill(name);
   await page.getByRole('navigation', { name: 'Existing packets', exact: true }).getByRole('button').click();
   await expect(page.getByTestId('classification-step')).toContainText('Export');
+});
+
+test('a confirmed unavailable first upload lets the reviewer replace the files', async ({ page }) => {
+  const keys: string[] = [];
+  await page.route('**/api/packets', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    keys.push(route.request().headers()['idempotency-key']);
+    if (keys.length === 1) return route.fulfill({ status: 503, json: {
+      error: 'The packet was not accepted.',
+      retry: 'Retry the same files with the same key when intake is available.',
+      accepted: false,
+      files: [{ occurrence: 1, name: 'unavailable.docx', status: 'unavailable',
+        reason: 'Local Office rendering is unavailable.', entries: [] }],
+    } });
+    return route.continue();
+  });
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Upload packet', exact: true })).toBeEnabled();
+  await page.getByTestId('upload-input').setInputFiles({
+    name: 'unavailable.docx', mimeType: 'application/octet-stream', buffer: Buffer.from('fixture')
+  });
+  await expect(page.getByTestId('upload-failure')).toContainText('Local Office rendering is unavailable');
+  const picker = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Choose different files' }).click();
+  await (await picker).setFiles({
+    name: 'replacement.pdf', mimeType: 'application/pdf', buffer: textPdf(['INVOICE\nSynthetic replacement'])
+  });
+  await expect(page.getByTestId('guided-document-type')).toBeVisible();
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).not.toBe(keys[1]);
 });

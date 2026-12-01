@@ -15,6 +15,8 @@ The generated PDFs are synthetic. All three are named `sample.pdf`; the second a
 
 Read `comparison.txt` for ordered pages (`attachment:page`), types, references and differences per document. `comparison.json` (`packet-comparison-report/v1`) includes the input SHA-256 and Paprika source ID per occurrence, overlapping document ordinals, page-level assembled types, per-field checks, missing stages, packet/run/workflow identity and reviewed revision/status. An output directory must be new. Reports and captures for private inputs can contain private text, filenames and references; keep those outside the checkout.
 
+Portable capture v1 assumes one native PDF or image source per attachment. Use the original page trace in the approved manifest for ZIP and Office packets; comparing those packets requires a versioned coordinate format for entries and worksheets.
+
 ## Submit the originals locally
 
 Use a trusted [Paprika package](packaging.md) with its complete runtime files and .NET 10 ASP.NET Core runtime. For a real evaluation place the baseline, originals, sandbox and output on approved local storage. Using the synthetic pair above:

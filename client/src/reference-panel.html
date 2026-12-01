@@ -42,7 +42,22 @@
         @if(connector.kind==='folderExport' || connector.kind==='httpDelivery') { <button type="button" (click)="deliver(connector)" [disabled]="busy() || !packetId()">Queue real delivery of current approved revision</button> }
       </article>
     } @empty { <p>No connectors configured.</p> }
-    @for(item of imports();track $index) { <p>{{item.name}} · {{item.status}} · {{item.packetId}}</p> }
+    @for(item of imports();track $index) {
+      <article>
+        <strong>{{item.name}}</strong> · {{item.status}} @if (item.packetId) { · {{item.packetId}} }
+        @if (item.error) { <p>{{item.error}}</p> }
+        @if (item.file; as file) {
+          @if (file.status === 'rejected' || file.status === 'unavailable') { <p>{{file.reason}}</p> }
+          @if (file.entries.length) {
+            <ul>
+              @for (entry of file.entries; track entry.occurrence) {
+                <li>Entry {{entry.occurrence}}: {{entry.name}} · {{entry.reason || (entry.status === 'directory' ? 'Directory.' : 'Not checked.')}}</li>
+              }
+            </ul>
+          }
+        }
+      </article>
+    }
   </details>
   <h4>Actual delivery ledger</h4>
   @for(delivery of deliveries();track delivery.id) {

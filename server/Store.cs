@@ -5,6 +5,8 @@ namespace paprika;
 
 public sealed class Store
 {
+    internal const string IntakeKeyConflict =
+        "Idempotency key was already used for different content or workflow selection.";
     public string Root { get; }
     internal IConfiguration Configuration { get; }
     private readonly object gate = new();
@@ -49,6 +51,9 @@ public sealed class Store
     }
 
     public string SourcePath(Packet p, Source s) => PacketArtifacts.SourcePath(p, s);
+
+    internal string AttachmentPath(Packet p, PacketAttachment a) =>
+        PacketArtifacts.SourcePath(p, a);
 
     internal bool Ready()
     {
@@ -136,12 +141,19 @@ public sealed class Store
         var workflow = packet.EffectiveWorkflow;
         if (workflow.Mode != "live")
             return workflow;
+        if (workflow.PageReader is "azure" or "openai" or "claude")
+            settings.RequirePageReader(
+                workflow.PageReader,
+                workflow.PageReaderModel,
+                workflow.PageReaderDestinationHash
+            );
         var (profile, model) = settings.ClassifierBinding(packet);
         var provider = WorkflowRegistry.RequireBoundLiveClassifier(
             settings,
             profile,
             model,
-            workflow.ClassifierBindingHash
+            workflow.ClassifierBindingHash,
+            workflow.PageReader
         );
         return workflow.ProviderProfile == provider && workflow.Model == model
             ? workflow
@@ -162,10 +174,122 @@ public sealed class Store
     {
         using var c = Open();
         using var tx = c.BeginTransaction();
+        if (key is not null && ReadIntakeReplay(c, tx, packet, key, selection) is { } replay)
+            return replay;
         using var q = c.CreateCommand();
         q.Transaction = tx;
-        string Fingerprint(string mode) =>
-            Convert.ToHexString(
+        try
+        {
+            packet.Workflow = selection is null
+                ? RetainedWorkflowForNewRun(packet, new Settings(Configuration))
+                : Workflows.Resolve(c, tx, selection);
+            packet.Mode = packet.Workflow.Mode;
+            packet.TestRun = selection?.TestRun ?? packet.TestRun;
+            packet.IntakeSelection = selection;
+        }
+        catch (WorkflowException ex)
+        {
+            return (null, ex.Code, ex.Message);
+        }
+        PacketArtifacts.PublishOriginals(packet);
+        q.CommandText = "INSERT INTO packets VALUES($id,$json)";
+        q.Parameters.AddWithValue("$id", packet.Id);
+        q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(packet, Contract.Json));
+        q.ExecuteNonQuery();
+        if (key is not null)
+        {
+            q.Parameters.Clear();
+            q.CommandText = "INSERT INTO intake_keys VALUES($key,$fingerprint,$id)";
+            q.Parameters.AddWithValue("$key", key);
+            q.Parameters.AddWithValue("$fingerprint", IntakeFingerprint(packet, packet.Mode));
+            q.Parameters.AddWithValue("$id", packet.Id);
+            q.ExecuteNonQuery();
+        }
+        Commit(tx, new ProcessPacket(packet.Id));
+        return (packet, 200, null);
+    }
+
+    internal (Packet? Packet, int Code, string? Error)? FindIntakeReplay(
+        Packet packet,
+        string? key,
+        WorkflowSelection selection
+    )
+    {
+        if (key is null)
+            return null;
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        return ReadIntakeReplay(db, tx, packet, key, selection);
+    }
+
+    private static (Packet? Packet, int Code, string? Error)? ReadIntakeReplay(
+        SqliteConnection db,
+        SqliteTransaction tx,
+        Packet submitted,
+        string key,
+        WorkflowSelection? selection
+    )
+    {
+        using var q = db.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText = "SELECT fingerprint, packet_id FROM intake_keys WHERE key=$key";
+        q.Parameters.AddWithValue("$key", key);
+        using var reader = q.ExecuteReader();
+        if (!reader.Read())
+            return null;
+        var fingerprint = reader.GetString(0);
+        var id = reader.GetString(1);
+        reader.Close();
+        var original = Read(db, tx, id)
+            ?? throw new WorkflowException(503, "The saved intake receipt is unavailable.");
+        // Older HTTP and folder packets were always native files. Match those bytes without
+        // running a parser again. Keep the original fingerprint for legacy Store callers.
+        var sameFiles =
+            submitted.Attachments.Count > 0 && original.Attachments.Count == 0
+                ? submitted
+                    .Attachments.Select(a => (a.Name, a.Sha256))
+                    .SequenceEqual(original.Sources.Select(s => (s.Name, s.Sha256)))
+                : fingerprint == IntakeFingerprint(submitted, original.Mode);
+        var matches =
+            sameFiles
+            && (selection is not null || submitted.Mode == original.Mode)
+            && (
+                selection is null
+                || (
+                    selection.TestRun == original.TestRun
+                    && (
+                        selection.WorkflowId is null
+                        || selection.WorkflowId == original.EffectiveWorkflow.Id
+                    )
+                    && (
+                        selection.WorkflowVersion is null
+                        || selection.WorkflowVersion == original.EffectiveWorkflow.Version
+                    )
+                    && (
+                        selection.WorkflowRevision is null
+                        || selection.WorkflowRevision == original.IntakeSelection?.WorkflowRevision
+                    )
+                )
+            );
+        return matches ? (original, 200, null) : (null, 409, IntakeKeyConflict);
+    }
+
+    private static string IntakeFingerprint(Packet packet, string mode) =>
+        packet.Attachments.Count > 0
+            ? "raw-v1:"
+                + Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(
+                        JsonSerializer.SerializeToUtf8Bytes(
+                            new
+                            {
+                                Mode = mode,
+                                Files = packet.Attachments.Select(a => new { a.Name, a.Sha256 }),
+                            },
+                            Contract.Json
+                        )
+                    )
+                )
+            : Convert.ToHexString(
                 System.Security.Cryptography.SHA256.HashData(
                     JsonSerializer.SerializeToUtf8Bytes(
                         new
@@ -182,81 +306,6 @@ public sealed class Store
                     )
                 )
             );
-        if (key is not null)
-        {
-            q.CommandText = "SELECT fingerprint, packet_id FROM intake_keys WHERE key=$key";
-            q.Parameters.AddWithValue("$key", key);
-            using var reader = q.ExecuteReader();
-            if (reader.Read())
-            {
-                var savedFingerprint = reader.GetString(0);
-                var id = reader.GetString(1);
-                reader.Close();
-                var original = Read(c, tx, id)!;
-                var matches =
-                    savedFingerprint == Fingerprint(original.Mode)
-                    && (selection is not null || packet.Mode == original.Mode)
-                    && (
-                        selection is null
-                        || (
-                            selection.TestRun == original.TestRun
-                            && (
-                                selection.WorkflowId is null
-                                || selection.WorkflowId == original.EffectiveWorkflow.Id
-                            )
-                            && (
-                                selection.WorkflowVersion is null
-                                || selection.WorkflowVersion == original.EffectiveWorkflow.Version
-                            )
-                            && (
-                                selection.WorkflowRevision is null
-                                || selection.WorkflowRevision
-                                    == original.IntakeSelection?.WorkflowRevision
-                            )
-                        )
-                    );
-                tx.Commit();
-                return matches
-                    ? (original, 200, null)
-                    : (
-                        null,
-                        409,
-                        "Idempotency key was already used for different content or workflow selection."
-                    );
-            }
-        }
-        try
-        {
-            packet.Workflow = selection is null
-                ? RetainedWorkflowForNewRun(packet, new Settings(Configuration))
-                : Workflows.Resolve(c, tx, selection);
-            packet.Mode = packet.Workflow.Mode;
-            packet.TestRun = selection?.TestRun ?? packet.TestRun;
-            packet.IntakeSelection = selection;
-        }
-        catch (WorkflowException ex)
-        {
-            return (null, ex.Code, ex.Message);
-        }
-        var fingerprint = Fingerprint(packet.Mode);
-        PacketArtifacts.PublishOriginals(packet);
-        q.Parameters.Clear();
-        q.CommandText = "INSERT INTO packets VALUES($id,$json)";
-        q.Parameters.AddWithValue("$id", packet.Id);
-        q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(packet, Contract.Json));
-        q.ExecuteNonQuery();
-        if (key is not null)
-        {
-            q.Parameters.Clear();
-            q.CommandText = "INSERT INTO intake_keys VALUES($key,$fingerprint,$id)";
-            q.Parameters.AddWithValue("$key", key);
-            q.Parameters.AddWithValue("$fingerprint", fingerprint);
-            q.Parameters.AddWithValue("$id", packet.Id);
-            q.ExecuteNonQuery();
-        }
-        Commit(tx, new ProcessPacket(packet.Id));
-        return (packet, 200, null);
-    }
 
     public (Packet? Packet, int Code, string? Error) Cancel(string id, int revision)
     {
@@ -328,6 +377,20 @@ public sealed class Store
         Directory.CreateDirectory(Path.Combine(Root, p.Id));
         try
         {
+            foreach (var original in parent.Attachments)
+            {
+                var attachment = new PacketAttachment
+                {
+                    Id = original.Id,
+                    Name = original.Name,
+                    Extension = original.Extension,
+                    Occurrence = original.Occurrence,
+                    SizeBytes = original.SizeBytes,
+                    Sha256 = original.Sha256,
+                };
+                File.Copy(AttachmentPath(parent, original), AttachmentPath(p, attachment));
+                p.Attachments.Add(attachment);
+            }
             foreach (var original in parent.Sources)
             {
                 // New run deliberately starts without OCR/configuration checkpoints.
@@ -336,6 +399,7 @@ public sealed class Store
                     Name = original.Name,
                     Extension = original.Extension,
                     PageCount = original.PageCount,
+                    Origin = original.Origin,
                 };
                 File.Copy(SourcePath(parent, original), SourcePath(p, source));
                 source.Sha256 = Pdfs.SourceHash(SourcePath(p, source));

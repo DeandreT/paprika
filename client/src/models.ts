@@ -10,12 +10,57 @@ export interface Page {
   sourceId: string;
   sourceName: string;
   pageNumber: number;
+  origin?: PageOrigin | null;
   previewUrl: string;
   text: string;
   predictedType: string;
   confidence: number;
   startProbability: number;
   reviewReasons: string[];
+}
+export interface PageOrigin {
+  source: {
+    attachmentId: string;
+    attachmentOccurrence: number;
+    attachmentName: string;
+    attachmentSha256: string;
+    archiveMember: { occurrence: number; path: string; sha256: string } | null;
+    worksheetOrdinal: number | null;
+    worksheetName: string | null;
+    renderer: string | null;
+  };
+  originalPageNumber: number | null;
+  renderedPageNumber: number | null;
+}
+export interface PacketAttachment {
+  id: string;
+  occurrence: number;
+  name: string;
+  extension: string;
+  sha256: string;
+  sizeBytes: number;
+  downloadUrl: string;
+}
+export interface PacketReviewSource {
+  id: string;
+  name: string;
+  extension: string;
+  pageCount: number;
+  sha256: string | null;
+  origin: PageOrigin["source"] | null;
+}
+export interface IntakeFileOutcome {
+  occurrence: number;
+  name: string;
+  status: string;
+  reason: string | null;
+  entries: IntakeFileOutcome[];
+}
+export interface IntakeError {
+  error: string;
+  retry: string;
+  accepted: false | null;
+  files: IntakeFileOutcome[];
 }
 export interface Document {
   id: string;
@@ -39,6 +84,8 @@ export interface Packet {
   revision: number;
   error?: string;
   pages: Page[];
+  attachments?: PacketAttachment[];
+  reviewSources?: PacketReviewSource[];
   documents: Document[];
   processing?: { stage: string; model?: string; elapsedMs?: number };
   audit?: { at: string; action: string; revision: number }[];
@@ -66,6 +113,8 @@ export interface WorkflowConfig {
   mode: "simulation" | "live";
   providerProfile: string;
   model: string;
+  pageReader?: PageReaderId;
+  pageReaderModel?: string;
   instructions: string;
   defaultSplit: SplitPolicy;
   identifierKinds: string[];
@@ -89,8 +138,10 @@ export interface WorkflowStats extends VersionRef {
   packets: number; review: number; failed: number; approved: number; corrections: number;
 }
 export type LegacyClassifierId = "jev" | "openai";
-export type ClassifierId = LegacyClassifierId | "custom";
+export type ClassifierId = LegacyClassifierId | "custom" | "claude" | "local" | "jev-image";
 export interface ClassifierProvider { id: ClassifierId; model: string; configured: boolean }
+export type PageReaderId = "tesseract" | "azure" | "openai" | "claude";
+export interface PageReaderInfo { id: PageReaderId; model: string | null; configured: boolean; reason?: string | null }
 export interface WorkflowCatalog {
   canUpload: boolean;
   liveModel: string;
@@ -99,6 +150,7 @@ export interface WorkflowCatalog {
   policies: string[];
   providerProfiles: string[];
   classifierProviders: ClassifierProvider[];
+  pageReaders: PageReaderInfo[];
   stats: WorkflowStats[];
 }
 export interface WorkflowSnapshot extends VersionRef {
@@ -109,6 +161,9 @@ export interface WorkflowSnapshot extends VersionRef {
   mode: "simulation" | "live";
   providerProfile: string;
   model: string;
+  pageReader?: PageReaderId;
+  pageReaderModel?: string;
+  pageReaderBinding?: { method: string; version: string; language: string };
   instructions: string;
   defaultSplit: SplitPolicy;
   identifierKinds: string[];

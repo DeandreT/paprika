@@ -19,36 +19,40 @@ public static class Pdfs
 
     public static int Validate(string path, string ext)
     {
-        var bytes = File.ReadAllBytes(path);
-        if (bytes.Length == 0)
-            throw new InvalidDataException();
+        using var input = File.OpenRead(path);
+        Span<byte> signature = stackalloc byte[8];
+        var length = input.ReadAtLeast(signature, signature.Length, throwOnEndOfStream: false);
+        var header = signature[..length];
         if (ext == ".pdf")
         {
-            if (!bytes.AsSpan().StartsWith("%PDF-"u8))
+            if (!header.StartsWith("%PDF-"u8))
                 throw new InvalidDataException();
-            using var pdf = PdfReader.Open(path, PdfDocumentOpenMode.Import);
-            if (pdf.SecuritySettings.IsEncrypted || pdf.PageCount < 1 || pdf.PageCount > 250)
-                throw new InvalidDataException();
+            input.Position = 0;
+            using var pdf = PdfReader.Open(input, PdfDocumentOpenMode.Import, password =>
+                password.Abort = true
+            );
+            if (pdf is null || pdf.SecuritySettings.IsEncrypted)
+                throw new PacketIntakeException("The PDF is encrypted or password-protected.");
+            if (pdf.PageCount < 1)
+                throw new PacketIntakeException("The PDF contains no pages.");
             return pdf.PageCount;
         }
         bool png =
-            ext == ".png"
-            && bytes.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
-        bool jpg =
-            ext is ".jpg" or ".jpeg"
-            && bytes.Length > 3
-            && bytes[0] == 255
-            && bytes[1] == 216
-            && bytes[2] == 255;
+            ext == ".png" && header.StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        bool jpg = ext is ".jpg" or ".jpeg" && header.StartsWith(new byte[] { 255, 216, 255 });
         if (!png && !jpg)
             throw new InvalidDataException();
-        using var image = XImage.FromFile(path);
+        using var codec = SkiaSharp.SKCodec.Create(path) ?? throw new InvalidDataException();
         if (
-            image.PixelWidth < 1
-            || image.PixelHeight < 1
-            || (long)image.PixelWidth * image.PixelHeight > 80_000_000
+            codec.Info.Width < 1
+            || codec.Info.Height < 1
+            || (long)codec.Info.Width * codec.Info.Height > 80_000_000
         )
-            throw new InvalidDataException();
+            throw new PacketIntakeException(
+                "The image exceeds the supported 80-megapixel limit.",
+                413
+            );
+        using var image = XImage.FromFile(path); // The approved PDF writer must support this encoding.
         return 1;
     }
 
@@ -225,6 +229,7 @@ public static class Pdfs
                                 p.SourceId,
                                 p.SourceName,
                                 p.PageNumber,
+                                p.Origin,
                             };
                         }),
                     }
@@ -254,6 +259,16 @@ public static class Pdfs
                         s.Name,
                         s.PageCount,
                         sha256 = s.Sha256 ?? SourceHash(store.SourcePath(packet, s)),
+                        s.Origin,
+                    }),
+                    attachments = packet.Attachments.Select(a => new
+                    {
+                        a.Id,
+                        a.Occurrence,
+                        a.Name,
+                        a.Extension,
+                        a.Sha256,
+                        a.SizeBytes,
                     }),
                     documents = mappings,
                     businessGroups = packet

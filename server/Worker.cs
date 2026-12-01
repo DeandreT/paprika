@@ -8,6 +8,11 @@ public static class Worker
             SourceId = s.Id,
             SourceName = s.Name,
             PageNumber = number,
+            Origin = s.Origin is { } origin
+                ? origin.Renderer is null
+                    ? new(origin, number, null)
+                    : new(origin, null, number)
+                : null,
             Text = text,
             PreviewUrl = $"/api/packets/{p.Id}/sources/{s.Id}",
         };
