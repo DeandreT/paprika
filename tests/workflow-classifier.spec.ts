@@ -109,7 +109,7 @@ test('upload readiness checks the selected classifier, pinned model, OCR and sco
   await page.reload();
   await expect(upload).toBeEnabled(); // local simulation
   await select.selectOption('openai@1');
-  await expect(status).toContainText('OCR not configured');
+  await expect(status).toContainText('OCR provider needs configuration.');
   await expect(upload).toBeDisabled();
   catalog.classifierProviders[1].model = 'decision-next';
   config.ocrConfigured = true;

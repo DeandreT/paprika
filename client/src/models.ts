@@ -125,6 +125,7 @@ export interface CatalogEntry extends VersionRef {
   resolvedClassifierProvider?: LegacyClassifierId;
   classifierBindingNeedsRepair?: boolean;
   classifierBindingUnavailable?: boolean;
+  pageReaderBindingUnavailable?: boolean;
   kind: CatalogKind;
   revision: number;
   status: "draft" | "published" | "archived";
@@ -139,9 +140,9 @@ export interface WorkflowStats extends VersionRef {
 }
 export type LegacyClassifierId = "jev" | "openai";
 export type ClassifierId = LegacyClassifierId | "custom" | "claude" | "local" | "jev-image";
-export interface ClassifierProvider { id: ClassifierId; model: string; configured: boolean }
+export interface ClassifierProvider { id: ClassifierId; model: string; configured: boolean; models?: string[] }
 export type PageReaderId = "tesseract" | "azure" | "openai" | "claude";
-export interface PageReaderInfo { id: PageReaderId; model: string | null; configured: boolean; reason?: string | null }
+export interface PageReaderInfo { id: PageReaderId; model: string | null; configured: boolean; reason?: string | null; models?: string[] }
 export interface WorkflowCatalog {
   canUpload: boolean;
   liveModel: string;

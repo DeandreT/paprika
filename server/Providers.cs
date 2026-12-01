@@ -131,11 +131,7 @@ public sealed partial class Settings(IConfiguration config)
     public string RequireLiveClassifier(string? profile, string? model, string? pageReader = null)
     {
         var provider = ResolveClassifierProvider(profile, model);
-        if (model != ClassifierModel(provider))
-            throw new WorkflowException(
-                400,
-                $"Model must match the approved model for the {provider} classifier."
-            );
+        RequireApprovedClassifierModel(provider, model);
         RequireClassifierKey(provider);
         if (provider is "local" or "jev-image" && pageReader is null)
             throw new WorkflowException(400, "This classifier requires an explicit page reader.");
@@ -145,6 +141,24 @@ public sealed partial class Settings(IConfiguration config)
                 "Live processing requires configured OCR credentials."
             );
         return provider;
+    }
+
+    internal void RequireApprovedClassifierModel(string provider, string? model)
+    {
+        if (provider == "claude")
+        {
+            if (!AllowsClaudeClassifierModel(model))
+                throw new WorkflowException(
+                    400,
+                    "The Claude classifier model is not approved for this server. Choose an approved model or restore model access."
+                );
+            return;
+        }
+        if (model != ClassifierModel(provider))
+            throw new WorkflowException(
+                400,
+                $"Model must match the approved model for the {provider} classifier."
+            );
     }
 
     internal (string? Profile, string Model) ClassifierBinding(Packet packet)
@@ -251,7 +265,7 @@ public sealed partial class Settings(IConfiguration config)
 
     internal Uri? RequirePageReader(string reader, string? model, string? destinationHash)
     {
-        if (model != PageReaderModel(reader))
+        if (reader == "claude" ? !AllowsClaudeReaderModel(model) : model != PageReaderModel(reader))
             throw new WorkflowException(
                 503,
                 $"The pinned {reader} page reader model is unavailable. Restore its configuration or select a new workflow version."
@@ -547,10 +561,6 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             throw new InvalidOperationException(
                 "Local keyword classification does not use a provider client."
             );
-        if (provider == "claude" && requestedModel != settings.ClaudeClassifierModel)
-            throw new ClaudeStageException(
-                "The pinned Claude classifier model is unavailable. Restore its configuration or select another workflow version."
-            );
         if (packet.Workflow is null && packet.Mode == "live")
         {
             // Checkpoint once, before any outbound request. A failed/resumed pre-workflow
@@ -569,11 +579,8 @@ public sealed partial class Providers(Settings settings, Store store, IHttpClien
             throw new JevImageStageException(
                 "The Jev image classifier requires an approved model and credential."
             );
-        if (provider == "claude" && !settings.ClaudeClassifierConfigured)
-            throw new ClaudeStageException(
-                "The Claude classifier requires an approved model and credential."
-            );
-        settings.RequireClassifierKey(provider);
+        if (provider != "claude")
+            settings.RequireClassifierKey(provider);
         var criteria = ClassifierCriteria(workflow);
         var payload = new
         {
