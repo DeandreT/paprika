@@ -413,10 +413,22 @@ public static class OperationsPlatformRegistration
             var provider = live.ProviderProfile is null or "default"
                 ? entry.ResolvedClassifierProvider
                 : live.ProviderProfile;
-            if (provider is not null)
-                selected.Add((provider, live.Model));
+            if (provider is not null && live.Model is { } model)
+                selected.Add((provider, model));
         }
-        return providers.Where(p => selected.Contains((p.Id, p.Model))).ToArray();
+        var readable = new List<ClassifierProviderInfo>();
+        foreach (var provider in providers)
+        {
+            if (provider.Models is { } models)
+            {
+                var used = models.Where(model => selected.Contains((provider.Id, model))).ToArray();
+                if (used.Length > 0)
+                    readable.Add(provider with { Models = used });
+            }
+            else if (selected.Contains((provider.Id, provider.Model)))
+                readable.Add(provider);
+        }
+        return readable.ToArray();
     }
 }
 

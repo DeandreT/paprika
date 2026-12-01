@@ -267,7 +267,7 @@ export class AppComponent {
     if (!entry?.workflow || !config || this.workflows.error()) return { ready: false, text: "Workflow unavailable for upload." };
     const { classifierProviders, pageReaders, canUpload } = this.workflows.catalog();
     const classifier = entry.workflow.mode === "live" ? classifierInfo(entry.workflow, classifierProviders, entry) : null;
-    const reader = pageReaderInfo(entry.workflow, pageReaders, config.ocrConfigured);
+    const reader = pageReaderInfo(entry.workflow, pageReaders, config.ocrConfigured, entry);
     const ready = canUpload && (classifier?.ready ?? true) && reader.ready;
     const details = classifier ? `${classifier.status} · ${reader.text}`
       : entry.workflow.pageReader ? `Simulation · Local keyword rules · ${reader.text}` : "Simulation · Local rules, no OCR";

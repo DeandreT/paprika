@@ -19,8 +19,12 @@ namespace paprika.Tests;
 
 public sealed class ClaudeProviderTests
 {
-    private const string ReaderModel = "claude-sonnet-4-6";
-    private const string ClassifierModel = "claude-haiku-4-5-20251001";
+    private const string ReaderModel = "claude-sonnet-5-5";
+    private const string ClassifierModel = "claude-haiku-5-5";
+    private const string OpusModel = "claude-opus-5-5";
+    private const string RetiredHaiku = "claude-haiku-4-5-20251001";
+    private const string RetiredSonnet = "claude-sonnet-4-6";
+    private const string RetiredOpus = "claude-opus-4-6";
     private const string JevImageModel = "jev-1.14.0";
     private const string AzureEndpoint = "https://ocr.example.test";
     private const string AzureOperation = AzureEndpoint + "/operations/fixture";
@@ -32,6 +36,734 @@ public sealed class ClaudeProviderTests
     private const string WorkflowId = "claude-mixed";
     private const string TessDirectoryVariable = "PAPRIKA_TEST_TESSERACT_DIRECTORY";
     private const string TessShipment = "00824751";
+
+    [Theory]
+    [InlineData("ReaderModel", "")]
+    [InlineData("ReaderModel", "claude-unsupported")]
+    [InlineData("ReaderAllowedModels", OpusModel + ",claude-unsupported")]
+    public void InvalidExplicitReaderConfigurationDoesNotEnableChoices(string setting, string value)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["paprika:Anthropic:ApiKey"] = ReaderKey,
+                    [$"paprika:Anthropic:{setting}"] = value,
+                }
+            )
+            .Build();
+        var settings = new Settings(configuration);
+        Assert.Empty(settings.ClaudeReaderModels);
+        Assert.False(settings.ClaudeReaderConfigured);
+        Assert.True(settings.ClaudeClassifierConfigured);
+        Assert.True(settings.AllowsClaudeClassifierModel(OpusModel));
+    }
+
+    [Fact]
+    public async Task CatalogOffersOnlyTheThreeCurrentModelsAndDefaultsBothStagesToHaiku()
+    {
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        var config = app.Services.GetRequiredService<IConfiguration>();
+        config["paprika:Anthropic:ReaderModel"] = null;
+        config["paprika:Anthropic:ClassifierModel"] = null;
+        var catalog = await Get(client, "/api/workflows");
+        foreach (var collection in new[] { "pageReaders", "classifierProviders" })
+        {
+            var stage = FindProvider(catalog, collection, "claude");
+            Assert.Equal(ClassifierModel, Text(stage, "model"));
+            Assert.Equal(
+                new[] { ClassifierModel, ReaderModel, OpusModel },
+                List(stage, "models").Select(model => model.GetString())
+            );
+            Assert.True(stage.GetProperty("configured").GetBoolean());
+        }
+        Assert.Equal(0, app.Transport.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("Reader", "Model", RetiredHaiku)]
+    [InlineData("Classifier", "Model", RetiredSonnet)]
+    [InlineData("Reader", "AllowedModels", RetiredOpus)]
+    [InlineData("Classifier", "AllowedModels", ClassifierModel + "," + RetiredHaiku)]
+    public async Task RetiredServerSettingsFailClosedWithoutAdvertisingTheOldId(
+        string stage,
+        string setting,
+        string value
+    )
+    {
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        app.Services.GetRequiredService<IConfiguration>()[$"paprika:Anthropic:{stage}{setting}"] =
+            value;
+        var catalog = await Get(client, "/api/workflows");
+        bool reader = stage == "Reader";
+        var blocked = FindProvider(
+            catalog,
+            reader ? "pageReaders" : "classifierProviders",
+            "claude"
+        );
+        var unaffected = FindProvider(
+            catalog,
+            reader ? "classifierProviders" : "pageReaders",
+            "claude"
+        );
+        Assert.False(blocked.GetProperty("configured").GetBoolean());
+        Assert.Empty(List(blocked, "models"));
+        Assert.True(unaffected.GetProperty("configured").GetBoolean());
+        Assert.Equal(3, List(unaffected, "models").Length);
+        Assert.DoesNotContain(RetiredHaiku, catalog.GetRawText());
+        Assert.DoesNotContain(RetiredSonnet, catalog.GetRawText());
+        Assert.DoesNotContain(RetiredOpus, catalog.GetRawText());
+        using var reject = await client.PostAsJsonAsync(
+            "/api/workflows/catalog",
+            WorkflowRequest(
+                WorkflowId,
+                "claude",
+                "claude",
+                release: "logistics",
+                claudeReaderModel: ReaderModel,
+                claudeModel: ClassifierModel
+            )
+        );
+        Assert.Equal(HttpStatusCode.BadRequest, reject.StatusCode);
+        Assert.Equal(0, app.Transport.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OmittedOrNullClaudeModelsUseStageDefaultsAndStaySaved(bool omit)
+    {
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        var body = JsonSerializer
+            .SerializeToNode(
+                WorkflowRequest(WorkflowId, "claude", "claude", release: "logistics"),
+                Contract.Json
+            )!
+            .AsObject();
+        var config = body["workflow"]!.AsObject();
+        foreach (var property in new[] { "model", "pageReaderModel" })
+        {
+            if (omit)
+                config.Remove(property);
+            else
+                config[property] = null;
+        }
+        using var created = await client.PostAsJsonAsync("/api/workflows/catalog", body);
+        var draft = await Read(created);
+        AssertClaudePins(draft, ReaderModel, ClassifierModel);
+
+        var configuration = app.Services.GetRequiredService<IConfiguration>();
+        configuration["paprika:Anthropic:ReaderModel"] = OpusModel;
+        configuration["paprika:Anthropic:ClassifierModel"] = OpusModel;
+        var catalog = await Get(client, "/api/workflows");
+        var reader = FindProvider(catalog, "pageReaders", "claude");
+        var classifier = FindProvider(catalog, "classifierProviders", "claude");
+        foreach (var stage in new[] { reader, classifier })
+        {
+            Assert.Equal(OpusModel, Text(stage, "model"));
+            Assert.Equal(
+                new[] { ClassifierModel, ReaderModel, OpusModel },
+                List(stage, "models").Select(model => model.GetString())
+            );
+            Assert.True(stage.GetProperty("configured").GetBoolean());
+        }
+        Assert.False(
+            FindProvider(catalog, "pageReaders", "openai").TryGetProperty("models", out _)
+        );
+        Assert.False(
+            FindProvider(catalog, "classifierProviders", "jev").TryGetProperty("models", out _)
+        );
+        var reopened = FindWorkflow(catalog, WorkflowId);
+        AssertClaudePins(reopened, ReaderModel, ClassifierModel);
+        Assert.False(reopened.TryGetProperty("pageReaderBindingUnavailable", out _));
+        Assert.False(reopened.TryGetProperty("classifierBindingUnavailable", out _));
+
+        var edited = JsonNode.Parse(reopened.GetRawText())!;
+        edited["description"] = "An unrelated edit after the defaults changed.";
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}/1";
+        using var saved = await client.PutAsJsonAsync(path, edited);
+        var savedDraft = await Read(saved);
+        AssertClaudePins(savedDraft, ReaderModel, ClassifierModel);
+        var published = await CatalogAction(client, path, "publish", savedDraft);
+        AssertClaudePins(published, ReaderModel, ClassifierModel);
+        Assert.Empty(app.Transport.Calls);
+    }
+
+    [Fact]
+    public async Task ExistingDraftWithoutModelFieldsUsesCurrentDefaultsAtPublication()
+    {
+        await using var app = new App();
+        using var client = app.CreateApiClient();
+        using var created = await client.PostAsJsonAsync(
+            "/api/workflows/catalog",
+            WorkflowRequest(WorkflowId, "claude", "claude", release: "logistics")
+        );
+        var draft = await Read(created);
+        using (var db = OpenDatabase(app))
+        using (var change = db.CreateCommand())
+        {
+            change.CommandText = """
+                UPDATE workflow_catalog
+                SET json = json_remove(json, '$.workflow.model', '$.workflow.pageReaderModel')
+                WHERE id = $id AND kind = 'workflow' AND version = 1
+                """;
+            change.Parameters.AddWithValue("$id", WorkflowId);
+            Assert.Equal(1, change.ExecuteNonQuery());
+        }
+        var reopened = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        Assert.False(reopened.TryGetProperty("pageReaderBindingUnavailable", out _));
+        Assert.False(reopened.TryGetProperty("classifierBindingUnavailable", out _));
+        var published = await CatalogAction(
+            client,
+            $"/api/workflows/catalog/workflow/{WorkflowId}/1",
+            "publish",
+            draft
+        );
+        AssertClaudePins(published, ReaderModel, ClassifierModel);
+        Assert.Empty(app.Transport.Calls);
+    }
+
+    [Theory]
+    [InlineData("claude", OpusModel)]
+    [InlineData("jev", "jev-latest")]
+    public async Task StoredRepairFlagAllowsAnExplicitApprovedClaudeSelection(
+        string previousClassifier,
+        string previousModel
+    )
+    {
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", previousClassifier, claudeModel: previousModel);
+        var original = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        var configuration = app.Services.GetRequiredService<IConfiguration>();
+        configuration["paprika:JevModel"] = "jev-updated";
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}";
+        await CatalogAction(client, path + "/1", "versions", original);
+        // Older servers marked copied drafts for repair when their pin differed from the default.
+        if (previousClassifier == "claude")
+        {
+            using var db = OpenDatabase(app);
+            using var change = db.CreateCommand();
+            change.CommandText = """
+                UPDATE workflow_catalog
+                SET json = json_set(json, '$.classifierBindingNeedsRepair', json('true'))
+                WHERE id = $id AND kind = 'workflow' AND version = 2
+                """;
+            change.Parameters.AddWithValue("$id", WorkflowId);
+            Assert.Equal(1, change.ExecuteNonQuery());
+        }
+        configuration["paprika:Anthropic:ClassifierAllowedModels"] =
+            $"{ClassifierModel},{ReaderModel}";
+        var blocked = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId, version: 2);
+        Assert.True(blocked.GetProperty("classifierBindingNeedsRepair").GetBoolean());
+        Assert.Equal(previousModel, Text(blocked.GetProperty("workflow"), "model"));
+
+        var edit = JsonNode.Parse(blocked.GetRawText())!;
+        edit["workflow"]!["providerProfile"] = "claude";
+        edit["workflow"]!.AsObject().Remove("model");
+        using var omitted = await client.PutAsJsonAsync(path + "/2", edit);
+        Assert.Equal(HttpStatusCode.BadRequest, omitted.StatusCode);
+        edit["workflow"]!["model"] = OpusModel;
+        using var disallowed = await client.PutAsJsonAsync(path + "/2", edit);
+        Assert.Equal(HttpStatusCode.BadRequest, disallowed.StatusCode);
+
+        edit["workflow"]!["model"] = ReaderModel;
+        using var repaired = await client.PutAsJsonAsync(path + "/2", edit);
+        var saved = await Read(repaired);
+        AssertClaudePins(saved, ReaderModel, ReaderModel);
+        Assert.False(saved.TryGetProperty("classifierBindingNeedsRepair", out _));
+        var published = await CatalogAction(client, path + "/2", "publish", saved);
+        AssertClaudePins(published, ReaderModel, ReaderModel);
+        var retained = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        Assert.Equal(
+            original.GetProperty("workflow").GetRawText(),
+            retained.GetProperty("workflow").GetRawText()
+        );
+        Assert.Equal(
+            original.GetProperty("revision").GetInt32(),
+            retained.GetProperty("revision").GetInt32()
+        );
+        Assert.Empty(app.Transport.Calls);
+    }
+
+    [Theory]
+    [InlineData("local", Simulation.Model)]
+    [InlineData("jev-image", JevImageModel)]
+    public async Task FlaggedDraftUsesNormalValidationForExplicitClassifierWithClaudeReader(
+        string classifier,
+        string model
+    )
+    {
+        await using var app = new App(readerKey: true, jevImage: true);
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", "jev");
+        var original = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        app.Services.GetRequiredService<IConfiguration>()["paprika:JevModel"] = "jev-updated";
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}";
+        await CatalogAction(client, path + "/1", "versions", original);
+        var draft = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId, version: 2);
+        Assert.True(draft.GetProperty("classifierBindingNeedsRepair").GetBoolean());
+
+        var edit = JsonNode.Parse(draft.GetRawText())!;
+        var config = edit["workflow"]!.AsObject();
+        config["model"] = model;
+        foreach (var invalidProfile in new string?[] { null, "default", "unknown" })
+        {
+            config["providerProfile"] = invalidProfile;
+            using var invalid = await client.PutAsJsonAsync(path + "/2", edit);
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        }
+        config["providerProfile"] = classifier;
+        config.Remove("pageReader");
+        config.Remove("pageReaderModel");
+        using var missingReader = await client.PutAsJsonAsync(path + "/2", edit);
+        Assert.Equal(HttpStatusCode.BadRequest, missingReader.StatusCode);
+        Assert.Contains("explicit page reader", await missingReader.Content.ReadAsStringAsync());
+
+        config["pageReader"] = "claude";
+        config["pageReaderModel"] = ReaderModel;
+        using var repaired = await client.PutAsJsonAsync(path + "/2", edit);
+        var saved = await Read(repaired);
+        Assert.False(saved.TryGetProperty("classifierBindingNeedsRepair", out _));
+        var published = await CatalogAction(client, path + "/2", "publish", saved);
+        Assert.Equal(ReaderModel, Text(published.GetProperty("workflow"), "pageReaderModel"));
+        Assert.Equal(classifier, Text(published.GetProperty("workflow"), "providerProfile"));
+        Assert.Equal(model, Text(published.GetProperty("workflow"), "model"));
+        Assert.Equal(
+            original.GetRawText(),
+            FindWorkflow(await Get(client, "/api/workflows"), WorkflowId).GetRawText()
+        );
+        Assert.Empty(app.Transport.Calls);
+    }
+
+    [Fact]
+    public async Task DifferentWorkflowsAndVersionsUseTheirOwnPinsOnTheSameServer()
+    {
+        const string other = "distinct-selected-models";
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(
+            client,
+            "claude",
+            "claude",
+            claudeModel: OpusModel,
+            claudeReaderModel: OpusModel
+        );
+        await PublishWorkflow(
+            client,
+            "claude",
+            "claude",
+            id: other,
+            claudeModel: ReaderModel,
+            claudeReaderModel: ClassifierModel
+        );
+        app.Transport.ExpectedReaderModel = OpusModel;
+        app.Transport.ExpectedClassifierModel = OpusModel;
+        app.Transport.CombinedResponse = (call, _) =>
+            call == 1
+                ? new("temporary refusal", "refusal")
+                : new(
+                    JsonSerializer.Serialize(
+                        new
+                        {
+                            status = "transcribed",
+                            text = ReadText,
+                            documentType = Type,
+                            boundary = "start",
+                        }
+                    )
+                );
+        var image = ReceiptImage();
+        var first = await Upload(client, WorkflowId, ("receipt.png", image));
+        var firstId = Text(first, "id");
+        var failed = await Finish(client, firstId);
+        Assert.Equal("failed", Text(failed, "status"));
+        Assert.Contains("refused", Text(failed, "error"));
+        AssertClaudePins(failed, OpusModel, OpusModel);
+
+        var configuration = app.Services.GetRequiredService<IConfiguration>();
+        configuration["paprika:Anthropic:ReaderModel"] = ClassifierModel;
+        configuration["paprika:Anthropic:ClassifierModel"] = ReaderModel;
+        var saved = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        AssertClaudePins(saved, OpusModel, OpusModel);
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}";
+        var next = await CatalogAction(client, path + "/1", "versions", saved);
+        AssertClaudePins(next, OpusModel, OpusModel);
+        var nextBody = JsonNode.Parse(next.GetRawText())!;
+        nextBody["workflow"]!["pageReaderModel"] = ClassifierModel;
+        nextBody["workflow"]!["model"] = ReaderModel;
+        using var edit = await client.PutAsJsonAsync(path + "/2", nextBody);
+        var publishedNext = await CatalogAction(client, path + "/2", "publish", await Read(edit));
+        AssertClaudePins(publishedNext, ClassifierModel, ReaderModel);
+
+        using var retry = await client.PostAsync($"/api/packets/{firstId}/retry", null);
+        retry.EnsureSuccessStatusCode();
+        var finished = await Finish(client, firstId);
+        Assert.Equal("review", Text(finished, "status"));
+        AssertClaudePins(finished, OpusModel, OpusModel);
+        Assert.DoesNotContain("private-mock", finished.GetRawText());
+        Assert.Equal(
+            failed.GetProperty("workflow").GetRawText(),
+            finished.GetProperty("workflow").GetRawText()
+        );
+        using var reprocess = await client.PostAsJsonAsync(
+            $"/api/packets/{firstId}/reprocess",
+            new { revision = finished.GetProperty("revision").GetInt32() }
+        );
+        var retained = await Finish(client, Text(await Read(reprocess), "id"));
+        Assert.Equal("review", Text(retained, "status"));
+        AssertClaudePins(retained, OpusModel, OpusModel);
+        Assert.Equal(Text(finished, "workflowSha256"), Text(retained, "workflowSha256"));
+        Assert.Equal(
+            Text(finished.GetProperty("workflow"), "hash"),
+            Text(retained.GetProperty("workflow"), "hash")
+        );
+
+        app.Transport.ExpectedReaderModel = ClassifierModel;
+        app.Transport.ExpectedClassifierModel = ReaderModel;
+        var different = await Upload(client, other, ("receipt.png", image));
+        var otherFinished = await Finish(client, Text(different, "id"));
+        Assert.Equal("review", Text(otherFinished, "status"));
+        AssertClaudePins(otherFinished, ClassifierModel, ReaderModel);
+        using var form = UploadForm(WorkflowId, [("receipt.png", image)], version: 2);
+        using var accepted = await client.PostAsync("/api/packets", form);
+        var latest = await Finish(client, Text(await Read(accepted), "id"));
+        Assert.Equal("review", Text(latest, "status"));
+        AssertClaudePins(latest, ClassifierModel, ReaderModel);
+        Assert.Equal(2, latest.GetProperty("workflow").GetProperty("version").GetInt32());
+        Assert.Equal(
+            new[]
+            {
+                "claude-combined",
+                "claude-combined",
+                "claude-combined",
+                "claude-reader",
+                "claude-classifier",
+                "claude-reader",
+                "claude-classifier",
+            },
+            app.Transport.Calls
+        );
+        Assert.Null(app.Transport.Failure);
+    }
+
+    [Theory]
+    [InlineData("pageReaderModel", "claude-arbitrary", "reader", false)]
+    [InlineData("pageReaderModel", OpusModel, "reader", true)]
+    [InlineData("model", "gpt-6-luna", "classifier", false)]
+    [InlineData("model", OpusModel, "classifier", true)]
+    [InlineData("pageReaderModel", RetiredHaiku, "reader", false)]
+    [InlineData("pageReaderModel", RetiredSonnet, "reader", false)]
+    [InlineData("model", RetiredHaiku, "classifier", false)]
+    [InlineData("model", RetiredSonnet, "classifier", false)]
+    [InlineData("model", RetiredOpus, "classifier", false)]
+    [InlineData("model", "claude-haiku-4-5", "classifier", false)]
+    public async Task DraftWritesRejectUnsupportedOrForbiddenIds(
+        string property,
+        string value,
+        string stage,
+        bool restrict
+    )
+    {
+        await using var app = new App(sharedClaudeKey: true);
+        using var client = app.CreateApiClient();
+        var configuration = app.Services.GetRequiredService<IConfiguration>();
+        if (restrict)
+        {
+            configuration["paprika:Anthropic:ReaderAllowedModels:0"] = ReaderModel;
+            configuration["paprika:Anthropic:ClassifierAllowedModels"] = ClassifierModel;
+        }
+        var body = JsonSerializer.SerializeToNode(
+            WorkflowRequest(WorkflowId, "claude", "claude", release: "logistics"),
+            Contract.Json
+        )!;
+        body["workflow"]![property] = value;
+        using var rejectedCreate = await client.PostAsJsonAsync("/api/workflows/catalog", body);
+        await AssertModelRejection(rejectedCreate);
+
+        body["workflow"]![property] = property == "model" ? ClassifierModel : ReaderModel;
+        using var created = await client.PostAsJsonAsync("/api/workflows/catalog", body);
+        var saved = await Read(created);
+        var edit = JsonNode.Parse(saved.GetRawText())!;
+        edit["workflow"]![property] = value;
+        using var rejectedEdit = await client.PutAsJsonAsync(
+            $"/api/workflows/catalog/workflow/{WorkflowId}/1",
+            edit
+        );
+        await AssertModelRejection(rejectedEdit);
+        var reopened = FindWorkflow(await Get(client, "/api/workflows"), WorkflowId);
+        Assert.Equal(saved.GetRawText(), reopened.GetRawText());
+        Assert.Equal(0, app.Transport.RequestCount);
+
+        async Task AssertModelRejection(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            using var error = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Contains(stage, Text(error.RootElement, "error"));
+            Assert.DoesNotContain(value, error.RootElement.GetRawText());
+        }
+    }
+
+    [Fact]
+    public async Task RetiredPublishedPinsBlockNewWorkAndRemainAvailableForReviewAndRepair()
+    {
+        await using var app = new App(readerKey: true, classifierKey: true);
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", "claude");
+        var image = ReceiptImage();
+        var existing = await Upload(client, WorkflowId, ("receipt.png", image));
+        var existingId = Text(existing, "id");
+        var review = await Finish(client, existingId);
+        Assert.Equal("review", Text(review, "status"));
+        var store = app.Services.GetRequiredService<Store>();
+        var packet = store.Get(existingId)!;
+        var legacy = WorkflowRegistry.WithHash(
+            packet.EffectiveWorkflow with
+            {
+                PageReaderModel = RetiredHaiku,
+                Model = RetiredSonnet,
+            }
+        );
+        packet.Workflow = legacy;
+        store.Save(packet);
+        // Emulate a catalog row saved before the upgrade without teaching this API to create old pins.
+        using (var db = OpenDatabase(app))
+        using (var change = db.CreateCommand())
+        {
+            change.CommandText = """
+                UPDATE workflow_catalog
+                SET json = json_set(json, '$.workflow.pageReaderModel', $reader, '$.workflow.model', $classifier)
+                WHERE kind = 'workflow' AND id = $id AND version = 1
+                """;
+            change.Parameters.AddWithValue("$reader", RetiredHaiku);
+            change.Parameters.AddWithValue("$classifier", RetiredSonnet);
+            change.Parameters.AddWithValue("$id", WorkflowId);
+            Assert.Equal(1, change.ExecuteNonQuery());
+        }
+        var retryable = new Packet
+        {
+            Name = "Pending historical packet",
+            Status = "failed",
+            Mode = "live",
+            Workflow = legacy,
+            Sources = packet.Sources,
+        };
+        store.Save(retryable);
+        int requestsBefore = app.Transport.RequestCount;
+        var catalog = await Get(client, "/api/workflows");
+        var previousDefault = catalog.GetProperty("defaultWorkflow").GetRawText();
+        var original = FindWorkflow(catalog, WorkflowId);
+        AssertClaudePins(original, RetiredHaiku, RetiredSonnet);
+        Assert.True(original.GetProperty("pageReaderBindingUnavailable").GetBoolean());
+        Assert.True(original.GetProperty("classifierBindingUnavailable").GetBoolean());
+        using var retiredDefault = await client.PutAsJsonAsync(
+            "/api/workflows/default",
+            new VersionRef(WorkflowId, 1)
+        );
+        Assert.Equal(HttpStatusCode.BadRequest, retiredDefault.StatusCode);
+        Assert.Contains(
+            "pinned Claude reader model",
+            await retiredDefault.Content.ReadAsStringAsync()
+        );
+        Assert.Equal(
+            previousDefault,
+            (await Get(client, "/api/workflows")).GetProperty("defaultWorkflow").GetRawText()
+        );
+        using var upload = UploadForm(WorkflowId, [("receipt.png", image)]);
+        using var denied = await client.PostAsync("/api/packets", upload);
+        Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+        using var deniedReplay = await client.PostAsJsonAsync(
+            $"/api/packets/{existingId}/reprocess",
+            new { revision = packet.Revision }
+        );
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, deniedReplay.StatusCode);
+        using var retry = await client.PostAsync($"/api/packets/{retryable.Id}/retry", null);
+        retry.EnsureSuccessStatusCode();
+        var failed = await Finish(client, retryable.Id);
+        Assert.Equal("failed", Text(failed, "status"));
+        Assert.Contains("pinned Claude reader model", Text(failed, "error"));
+        AssertClaudePins(failed, RetiredHaiku, RetiredSonnet);
+        Assert.Equal(requestsBefore, app.Transport.RequestCount);
+
+        using var approval = await client.PutAsJsonAsync(
+            $"/api/packets/{existingId}/review",
+            new ReviewRequest(packet.Revision, packet.Documents, true)
+        );
+        var approved = await Read(approval);
+        Assert.Equal("approved", Text(approved, "status"));
+        AssertClaudePins(approved, RetiredHaiku, RetiredSonnet);
+        Assert.Equal(legacy.Hash, Text(approved.GetProperty("workflow"), "hash"));
+        using var export = await client.GetAsync($"/api/packets/{existingId}/export");
+        export.EnsureSuccessStatusCode();
+        Assert.Equal("application/zip", export.Content.Headers.ContentType?.MediaType);
+
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}";
+        var draft = await CatalogAction(client, path + "/1", "versions", original);
+        AssertClaudePins(draft, RetiredHaiku, RetiredSonnet);
+        using var stalePublish = await client.PostAsJsonAsync(
+            path + "/2/publish",
+            new { revision = 1 }
+        );
+        Assert.Equal(HttpStatusCode.BadRequest, stalePublish.StatusCode);
+        var edit = JsonNode.Parse(draft.GetRawText())!;
+        edit["workflow"]!["pageReaderModel"] = null;
+        edit["workflow"]!["model"] = null;
+        using var implicitRepair = await client.PutAsJsonAsync(path + "/2", edit);
+        Assert.Equal(HttpStatusCode.BadRequest, implicitRepair.StatusCode);
+        edit["workflow"]!["pageReaderModel"] = ReaderModel;
+        edit["workflow"]!["model"] = RetiredSonnet;
+        using var incompleteRepair = await client.PutAsJsonAsync(path + "/2", edit);
+        Assert.Equal(HttpStatusCode.BadRequest, incompleteRepair.StatusCode);
+        edit["workflow"]!["model"] = ClassifierModel;
+        using var bothRepaired = await client.PutAsJsonAsync(path + "/2", edit);
+        var published = await CatalogAction(
+            client,
+            path + "/2",
+            "publish",
+            await Read(bothRepaired)
+        );
+        AssertClaudePins(published, ReaderModel, ClassifierModel);
+        using var newDefault = await client.PutAsJsonAsync(
+            "/api/workflows/default",
+            new VersionRef(WorkflowId, 2)
+        );
+        newDefault.EnsureSuccessStatusCode();
+        var updatedCatalog = await Get(client, "/api/workflows");
+        Assert.Equal(
+            new VersionRef(WorkflowId, 2),
+            updatedCatalog.GetProperty("defaultWorkflow").Deserialize<VersionRef>(Contract.Json)
+        );
+        Assert.Equal(original.GetRawText(), FindWorkflow(updatedCatalog, WorkflowId).GetRawText());
+        Assert.Equal(requestsBefore, app.Transport.RequestCount);
+
+        using var rerun = await client.PostAsJsonAsync(
+            $"/api/packets/{existingId}/reprocess",
+            new
+            {
+                revision = approved.GetProperty("revision").GetInt32(),
+                workflowId = WorkflowId,
+                workflowVersion = 2,
+            }
+        );
+        var repaired = await Finish(client, Text(await Read(rerun), "id"));
+        Assert.Equal("review", Text(repaired, "status"));
+        AssertClaudePins(repaired, ReaderModel, ClassifierModel);
+        Assert.Equal(requestsBefore + 2, app.Transport.RequestCount);
+        var retained = await Get(client, $"/api/packets/{existingId}");
+        Assert.Equal(
+            approved.GetProperty("workflow").GetRawText(),
+            retained.GetProperty("workflow").GetRawText()
+        );
+        Assert.Equal(Text(approved, "workflowSha256"), Text(retained, "workflowSha256"));
+        Assert.Null(app.Transport.Failure);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExcludedDefaultRequiresASelectionAndBlocksOnlyTheRevokedStage(
+        bool restrictReader
+    )
+    {
+        await using var app = new App(sharedClaudeKey: true, sameClaudeModel: true);
+        app.Transport.CombinedResponse = (_, _) => new("temporary refusal", "refusal");
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", "claude", claudeModel: ReaderModel);
+        var selected = new VersionRef(WorkflowId, 1);
+        using var originalDefault = await client.PutAsJsonAsync("/api/workflows/default", selected);
+        originalDefault.EnsureSuccessStatusCode();
+        var image = ReceiptImage();
+        var accepted = await Upload(client, WorkflowId, ("receipt.png", image));
+        var id = Text(accepted, "id");
+        var failed = await Finish(client, id);
+        Assert.Contains("refused", Text(failed, "error"));
+
+        var stage = restrictReader ? "Reader" : "Classifier";
+        app.Services.GetRequiredService<IConfiguration>()[
+            $"paprika:Anthropic:{stage}AllowedModels"
+        ] = OpusModel;
+        var catalog = await Get(client, "/api/workflows");
+        Assert.Equal(
+            selected,
+            catalog.GetProperty("defaultWorkflow").Deserialize<VersionRef>(Contract.Json)
+        );
+        using var blockedDefault = await client.PutAsJsonAsync("/api/workflows/default", selected);
+        Assert.Equal(HttpStatusCode.BadRequest, blockedDefault.StatusCode);
+        Assert.Contains(
+            $"pinned Claude {stage.ToLowerInvariant()} model",
+            await blockedDefault.Content.ReadAsStringAsync()
+        );
+        var stageInfo = FindProvider(
+            catalog,
+            restrictReader ? "pageReaders" : "classifierProviders",
+            "claude"
+        );
+        Assert.Equal(ReaderModel, Text(stageInfo, "model"));
+        Assert.True(stageInfo.GetProperty("configured").GetBoolean());
+        Assert.Equal(OpusModel, Assert.Single(List(stageInfo, "models")).GetString());
+        var pinned = FindWorkflow(catalog, WorkflowId);
+        AssertClaudePins(pinned, ReaderModel, ReaderModel);
+        Assert.Equal(restrictReader, pinned.TryGetProperty("pageReaderBindingUnavailable", out _));
+        Assert.Equal(!restrictReader, pinned.TryGetProperty("classifierBindingUnavailable", out _));
+
+        var newBody = JsonSerializer.SerializeToNode(
+            WorkflowRequest("needs-choice", "claude", "claude", claudeModel: ReaderModel),
+            Contract.Json
+        )!;
+        var field = restrictReader ? "pageReaderModel" : "model";
+        newBody["workflow"]![field] = null;
+        using var noDefault = await client.PostAsJsonAsync("/api/workflows/catalog", newBody);
+        Assert.Equal(HttpStatusCode.BadRequest, noDefault.StatusCode);
+        Assert.Contains("approved", await noDefault.Content.ReadAsStringAsync());
+
+        using var staleForm = UploadForm(WorkflowId, [("receipt.png", image)]);
+        using var staleIntake = await client.PostAsync("/api/packets", staleForm);
+        Assert.Equal(
+            restrictReader ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.BadRequest,
+            staleIntake.StatusCode
+        );
+        using var retry = await client.PostAsync($"/api/packets/{id}/retry", null);
+        retry.EnsureSuccessStatusCode();
+        var blocked = await Finish(client, id);
+        Assert.Equal("failed", Text(blocked, "status"));
+        Assert.Contains($"pinned Claude {stage.ToLowerInvariant()} model", Text(blocked, "error"));
+        AssertClaudePins(blocked, ReaderModel, ReaderModel);
+        Assert.Equal("claude-combined", Assert.Single(app.Transport.Calls));
+
+        var path = $"/api/workflows/catalog/workflow/{WorkflowId}";
+        var draft = await CatalogAction(client, path + "/1", "versions", pinned);
+        var staleDraftField = restrictReader
+            ? "pageReaderBindingUnavailable"
+            : "classifierBindingUnavailable";
+        Assert.True(draft.GetProperty(staleDraftField).GetBoolean());
+        using var stalePublish = await client.PostAsJsonAsync(
+            path + "/2/publish",
+            new { revision = 1 }
+        );
+        Assert.Equal(HttpStatusCode.BadRequest, stalePublish.StatusCode);
+        var repaired = JsonNode.Parse(draft.GetRawText())!;
+        repaired["workflow"]![field] = OpusModel;
+        using var edit = await client.PutAsJsonAsync(path + "/2", repaired);
+        var published = await CatalogAction(client, path + "/2", "publish", await Read(edit));
+        var expectedReader = restrictReader ? OpusModel : ReaderModel;
+        var expectedClassifier = restrictReader ? ReaderModel : OpusModel;
+        AssertClaudePins(published, expectedReader, expectedClassifier);
+        app.Transport.ExpectedReaderModel = expectedReader;
+        app.Transport.ExpectedClassifierModel = expectedClassifier;
+        using var eligibleForm = UploadForm(WorkflowId, [("receipt.png", image)], version: 2);
+        using var eligibleIntake = await client.PostAsync("/api/packets", eligibleForm);
+        var finished = await Finish(client, Text(await Read(eligibleIntake), "id"));
+        Assert.Equal("review", Text(finished, "status"));
+        AssertClaudePins(finished, expectedReader, expectedClassifier);
+        Assert.Equal(
+            new[] { "claude-combined", "claude-reader", "claude-classifier" },
+            app.Transport.Calls
+        );
+        Assert.Null(app.Transport.Failure);
+    }
 
     [Theory]
     [InlineData("claude", "local", "claude-reader")]
@@ -214,8 +946,10 @@ public sealed class ClaudeProviderTests
         Assert.Null(app.Transport.Failure);
     }
 
-    [Fact]
-    public async Task FusionEligibleRetryClassifiesAPreexistingReadAsTextOnly()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CachedReadCanBeClassifiedOnlyWhileItsReaderPinIsAllowed(bool revokeReader)
     {
         await using var app = new App(sharedClaudeKey: true, sameClaudeModel: true);
         app.Transport.CombinedResponse = (_, _) => new("refused private output", "refusal");
@@ -235,14 +969,94 @@ public sealed class ClaudeProviderTests
         var checkpoint = Worker.MakePage(saved, Assert.Single(saved.Sources), 1, ReadText);
         saved.Pages.Add(checkpoint);
         store.Save(saved);
+        if (revokeReader)
+            app.Services.GetRequiredService<IConfiguration>()[
+                "paprika:Anthropic:ReaderAllowedModels"
+            ] = OpusModel;
 
         using var retry = await client.PostAsync($"/api/packets/{id}/retry", null);
         retry.EnsureSuccessStatusCode();
         var finished = await Finish(client, id);
-        Assert.Equal("review", Text(finished, "status"));
-        Assert.Equal(checkpoint.Id, Text(Assert.Single(List(finished, "pages")), "id"));
-        Assert.Equal(new[] { "claude-combined", "claude-classifier" }, app.Transport.Calls);
-        Assert.Equal(ReadText, Assert.Single(app.Transport.CurrentTexts));
+        var retainedPage = Assert.Single(List(finished, "pages"));
+        Assert.Equal(checkpoint.Id, Text(retainedPage, "id"));
+        Assert.Equal(ReadText, Text(retainedPage, "text"));
+        if (revokeReader)
+        {
+            Assert.Equal("failed", Text(finished, "status"));
+            Assert.Contains("pinned Claude reader model", Text(finished, "error"));
+            Assert.Equal("claude-combined", Assert.Single(app.Transport.Calls));
+            Assert.Empty(app.Transport.CurrentTexts);
+        }
+        else
+        {
+            Assert.Equal("review", Text(finished, "status"));
+            Assert.Equal(new[] { "claude-combined", "claude-classifier" }, app.Transport.Calls);
+            Assert.Equal(ReadText, Assert.Single(app.Transport.CurrentTexts));
+        }
+        Assert.Null(app.Transport.Failure);
+    }
+
+    [Theory]
+    [InlineData(false, "classifier")]
+    [InlineData(true, "reader")]
+    public async Task RetryBlocksRetiredClaudePinsBeforeAnyOtherProviderWork(
+        bool readerRetired,
+        string expectedStage
+    )
+    {
+        await using var app = new App(azure: true, jev: true, readerKey: true, classifierKey: true);
+        app.Transport.RejectAnyRequest = true;
+        using var client = app.CreateApiClient();
+        var store = app.Services.GetRequiredService<Store>();
+        var settings = app.Services.GetRequiredService<Settings>();
+        var workflow = WorkflowRegistry.WithHash(
+            WorkflowRegistry.Legacy("live") with
+            {
+                PageReader = readerRetired ? "claude" : "azure",
+                PageReaderModel = readerRetired ? RetiredHaiku : null,
+                PageReaderDestinationHash = readerRetired
+                    ? null
+                    : settings.PageReaderDestinationHash("azure"),
+                ProviderProfile = readerRetired ? "jev" : "claude",
+                Model = readerRetired ? "jev-latest" : RetiredSonnet,
+            }
+        );
+        var source = new Source
+        {
+            Name = "receipt.png",
+            Extension = ".png",
+            PageCount = 1,
+        };
+        var packet = new Packet
+        {
+            Name = "Legacy resume",
+            Mode = "live",
+            Status = "failed",
+            Workflow = workflow,
+            Sources = [source],
+        };
+        if (readerRetired)
+            packet.Pages.Add(Worker.MakePage(packet, source, 1, ReadText));
+        var sourcePath = store.SourcePath(packet, source);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllBytesAsync(sourcePath, ReceiptImage());
+        store.Save(packet);
+        using var retry = await client.PostAsync($"/api/packets/{packet.Id}/retry", null);
+        retry.EnsureSuccessStatusCode();
+        var failed = await Finish(client, packet.Id);
+        Assert.Equal("failed", Text(failed, "status"));
+        Assert.Contains($"pinned Claude {expectedStage} model", Text(failed, "error"));
+        var retained = store.Get(packet.Id)!;
+        Assert.Equal(
+            JsonSerializer.Serialize(packet.Pages, Contract.Json),
+            JsonSerializer.Serialize(retained.Pages, Contract.Json)
+        );
+        Assert.Equal(
+            JsonSerializer.Serialize(packet.Sources, Contract.Json),
+            JsonSerializer.Serialize(retained.Sources, Contract.Json)
+        );
+        Assert.Equal(workflow.Hash, retained.EffectiveWorkflow.Hash);
+        Assert.Equal(0, app.Transport.RequestCount);
         Assert.Null(app.Transport.Failure);
     }
 
@@ -321,8 +1135,8 @@ public sealed class ClaudeProviderTests
         Assert.Equal(new[] { "", ReadText, "" }, app.Transport.PreviousTexts);
         Assert.Null(app.Transport.Failure);
 
-        app.Services.GetRequiredService<IConfiguration>()["paprika:Anthropic:ReaderModel"] =
-            "claude-opus-4-6";
+        app.Services.GetRequiredService<IConfiguration>()["paprika:Anthropic:ReaderAllowedModels"] =
+            OpusModel;
         using var reprocessed = await client.PostAsJsonAsync(
             $"/api/packets/{id}/reprocess",
             new { revision = finished.GetProperty("revision").GetInt32() }
@@ -351,7 +1165,7 @@ public sealed class ClaudeProviderTests
         await using var app = new App(readerKey, classifierKey, openAi: reader == "openai");
         using var client = app.CreateApiClient();
         await PublishWorkflow(client, reader, classifier);
-        using var form = UploadForm(WorkflowId, ("receipt.png", ReceiptImage()));
+        using var form = UploadForm(WorkflowId, [("receipt.png", ReceiptImage())]);
         using var response = await client.PostAsync("/api/packets", form);
         Assert.Equal(
             reader == "claude" ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.BadRequest,
@@ -369,6 +1183,12 @@ public sealed class ClaudeProviderTests
 
     [Theory]
     [InlineData("refusal", """{"status":"transcribed","text":"untrusted response"}""", "refused")]
+    [InlineData("max_tokens", """{"status":"transcribed","text":"private partial"}""", "truncated")]
+    [InlineData(
+        "model_context_window_exceeded",
+        """{"status":"transcribed","text":"private partial"}""",
+        "truncated"
+    )]
     [InlineData("end_turn", """{"status":"transcribed"}""", "invalid or unsupported")]
     [InlineData("end_turn", """{"status":"unreadable","text":""}""", "could not read")]
     [InlineData("end_turn", """{"status":"transcribed","text":""}""", "invalid or unsupported")]
@@ -385,6 +1205,44 @@ public sealed class ClaudeProviderTests
         Assert.Empty(List(failed, "pages"));
         Assert.Empty(List(failed, "documents"));
         Assert.Equal("claude-reader", Assert.Single(app.Transport.Calls));
+        Assert.Null(app.Transport.Failure);
+    }
+
+    [Theory]
+    [InlineData("no text")]
+    [InlineData("two text blocks")]
+    [InlineData("tool use")]
+    public async Task OpusRequiresOneUnambiguousStructuredResult(string response)
+    {
+        await using var app = new App(readerKey: true);
+        app.Transport.ExpectedReaderModel = OpusModel;
+        var result = new
+        {
+            type = "text",
+            text = """{"status":"transcribed","text":"private partial"}""",
+        };
+        var thinking = new
+        {
+            type = "thinking",
+            thinking = "private reasoning",
+            signature = "mock",
+        };
+        object[] blocks = response switch
+        {
+            "no text" => [thinking],
+            "two text blocks" => [thinking, result, result],
+            _ => [thinking, new { type = "tool_use", input = new { } }, result],
+        };
+        app.Transport.ReaderResponse = _ => new("", Content: blocks);
+        using var client = app.CreateApiClient();
+        await PublishWorkflow(client, "claude", "local", claudeReaderModel: OpusModel);
+        var accepted = await Upload(client, WorkflowId, ("receipt.png", ReceiptImage()));
+        var failed = await Finish(client, Text(accepted, "id"));
+        Assert.Equal("failed", Text(failed, "status"));
+        Assert.Contains("invalid or unsupported", Text(failed, "error"));
+        Assert.Empty(List(failed, "pages"));
+        Assert.DoesNotContain("private", failed.GetRawText());
+        Assert.Equal(1, app.Transport.RequestCount);
         Assert.Null(app.Transport.Failure);
     }
 
@@ -561,7 +1419,8 @@ public sealed class ClaudeProviderTests
         string classifier,
         string mode = "live",
         string id = WorkflowId,
-        string? claudeModel = null
+        string? claudeModel = null,
+        string? claudeReaderModel = null
     )
     {
         if (
@@ -604,32 +1463,65 @@ public sealed class ClaudeProviderTests
         }
         await CreateAndPublish(
             client,
-            new
-            {
-                kind = "workflow",
+            WorkflowRequest(
                 id,
-                name = "Warehouse workflow",
-                description = "",
-                workflow = new
-                {
-                    release = new VersionRef("warehouse-taxonomy", 1),
-                    mode,
-                    providerProfile = classifier,
-                    model = classifier switch
-                    {
-                        "claude" => claudeModel ?? ClassifierModel,
-                        "jev" => "jev-latest",
-                        "jev-image" => JevImageModel,
-                        _ => Simulation.Model,
-                    },
-                    pageReader = reader,
-                    instructions = "",
-                    defaultSplit = new SplitPolicy("classifier"),
-                    identifierKinds = new[] { "shipment" },
-                    requiredIdentifierKinds = Array.Empty<string>(),
-                },
-            }
+                reader,
+                classifier,
+                mode,
+                claudeModel: claudeModel,
+                claudeReaderModel: claudeReaderModel
+            )
         );
+    }
+
+    private static object WorkflowRequest(
+        string id,
+        string reader,
+        string classifier,
+        string mode = "live",
+        string release = "warehouse-taxonomy",
+        string? claudeModel = null,
+        string? claudeReaderModel = null
+    ) =>
+        new
+        {
+            kind = "workflow",
+            id,
+            name = "Warehouse workflow",
+            description = "",
+            workflow = new
+            {
+                release = new VersionRef(release, 1),
+                mode,
+                providerProfile = classifier,
+                model = classifier switch
+                {
+                    "claude" => claudeModel ?? ClassifierModel,
+                    "jev" => "jev-latest",
+                    "jev-image" => JevImageModel,
+                    _ => Simulation.Model,
+                },
+                pageReader = reader,
+                pageReaderModel = claudeReaderModel,
+                instructions = "",
+                defaultSplit = new SplitPolicy("classifier"),
+                identifierKinds = new[] { "shipment" },
+                requiredIdentifierKinds = Array.Empty<string>(),
+            },
+        };
+
+    private static async Task<JsonElement> CatalogAction(
+        HttpClient client,
+        string path,
+        string action,
+        JsonElement draft
+    )
+    {
+        using var response = await client.PostAsJsonAsync(
+            $"{path}/{action}",
+            new { revision = draft.GetProperty("revision").GetInt32() }
+        );
+        return await Read(response);
     }
 
     private static async Task CreateAndPublish(HttpClient client, object request)
@@ -645,11 +1537,10 @@ public sealed class ClaudeProviderTests
             using var edited = await client.PutAsJsonAsync(path, editorBody);
             draft = await Read(edited);
         }
-        using var published = await client.PostAsJsonAsync(
-            path + "/publish",
-            new { revision = draft.GetProperty("revision").GetInt32() }
+        Assert.Equal(
+            "published",
+            Text(await CatalogAction(client, path, "publish", draft), "status")
         );
-        Assert.Equal("published", Text(await Read(published), "status"));
     }
 
     private static async Task<JsonElement> Upload(
@@ -665,14 +1556,15 @@ public sealed class ClaudeProviderTests
 
     private static MultipartFormDataContent UploadForm(
         string? workflow,
-        params (string Name, byte[] Bytes)[] files
+        (string Name, byte[] Bytes)[] files,
+        int version = 1
     )
     {
         var form = new MultipartFormDataContent();
         if (workflow is not null)
         {
             form.Add(new StringContent(workflow), "workflowId");
-            form.Add(new StringContent("1"), "workflowVersion");
+            form.Add(new StringContent(version.ToString()), "workflowVersion");
         }
         foreach (var file in files)
         {
@@ -722,6 +1614,26 @@ public sealed class ClaudeProviderTests
 
     private static JsonElement FindProvider(JsonElement catalog, string providers, string id) =>
         Assert.Single(List(catalog, providers), candidate => Text(candidate, "id") == id);
+
+    private static JsonElement FindWorkflow(JsonElement catalog, string id, int version = 1) =>
+        Assert.Single(List(catalog, "entries"), entry =>
+            Text(entry, "kind") == "workflow"
+            && Text(entry, "id") == id
+            && entry.GetProperty("version").GetInt32() == version
+        );
+
+    private static void AssertClaudePins(
+        JsonElement entry,
+        string readerModel,
+        string classifierModel
+    )
+    {
+        var workflow = entry.GetProperty("workflow");
+        Assert.Equal("claude", Text(workflow, "pageReader"));
+        Assert.Equal("claude", Text(workflow, "providerProfile"));
+        Assert.Equal(readerModel, Text(workflow, "pageReaderModel"));
+        Assert.Equal(classifierModel, Text(workflow, "model"));
+    }
 
     private static void AssertSecretsAbsent(JsonElement value)
     {
@@ -785,8 +1697,9 @@ public sealed class ClaudeProviderTests
                             ["paprika:Anthropic:ApiKey"] = sharedClaudeKey ? ReaderKey : "",
                             ["ANTHROPIC_API_KEY"] = "",
                             ["paprika:Anthropic:ReaderModel"] = ReaderModel,
-                            ["paprika:Anthropic:ClassifierModel"] =
-                                Transport.ExpectedClassifierModel,
+                            ["paprika:Anthropic:ClassifierModel"] = sameClaudeModel
+                                ? ReaderModel
+                                : ClassifierModel,
                             ["paprika:Anthropic:ReaderApiKey"] =
                                 sharedClaudeKey ? null
                                 : readerKey ? ReaderKey
@@ -824,7 +1737,11 @@ public sealed class ClaudeProviderTests
         }
     }
 
-    private sealed record FakeReply(string Output, string Stop = "end_turn");
+    private sealed record FakeReply(
+        string Output,
+        string Stop = "end_turn",
+        object[]? Content = null
+    );
 
     private sealed class FakeTransport : HttpMessageHandler, IHttpClientFactory
     {
@@ -833,9 +1750,12 @@ public sealed class ClaudeProviderTests
         public ConcurrentQueue<string> CurrentTexts { get; } = new();
         public Exception? Failure { get; private set; }
         public string JevType { get; set; } = Type;
-        public string ExpectedClassifierModel { get; init; } = ClassifierModel;
+        public string ExpectedReaderModel { get; set; } = ReaderModel;
+        public string ExpectedClassifierModel { get; set; } = ClassifierModel;
         public string ExpectedClassifierKey { get; init; } = ClassifierKey;
         public string ExpectedShipment { get; set; } = "000047";
+        public int RequestCount => Volatile.Read(ref requests);
+        public bool RejectAnyRequest { get; set; }
         public Func<int, FakeReply> ReaderResponse { get; set; } =
             _ => new(JsonSerializer.Serialize(new { status = "transcribed", text = ReadText }));
         public Func<int, JsonElement, FakeReply> ClassifierResponse { get; set; } =
@@ -845,6 +1765,7 @@ public sealed class ClaudeProviderTests
         private int readers;
         private int classifiers;
         private int combined;
+        private int requests;
 
         public HttpClient CreateClient(string name)
         {
@@ -857,8 +1778,10 @@ public sealed class ClaudeProviderTests
             CancellationToken ct
         )
         {
+            Interlocked.Increment(ref requests);
             try
             {
+                Assert.False(RejectAnyRequest, "The blocked workflow must not call a provider.");
                 if (request.RequestUri!.GetLeftPart(UriPartial.Authority) == AzureEndpoint)
                     return await Azure(request, ct);
 
@@ -889,10 +1812,28 @@ public sealed class ClaudeProviderTests
             );
             Assert.Null(request.Headers.Authorization);
             var model = Text(body, "model");
+            var thinking = body.GetProperty("thinking");
+            Assert.Equal(
+                model switch
+                {
+                    ReaderModel => "between_tools",
+                    ClassifierModel => "disabled",
+                    OpusModel => "adaptive",
+                    _ => throw new InvalidOperationException("Unexpected Claude model ID."),
+                },
+                Text(thinking, "type")
+            );
+            Assert.Equal(model == OpusModel ? 2 : 1, thinking.GetPropertyCount());
+            if (model == OpusModel)
+                Assert.Equal("omitted", Text(thinking, "display"));
+            foreach (var unsupported in new[] { "tools", "temperature", "top_p", "top_k" })
+                Assert.False(body.TryGetProperty(unsupported, out _));
             var message = Assert.Single(List(body, "messages"));
             Assert.Equal("user", Text(message, "role"));
             var blocks = List(message, "content");
-            var format = body.GetProperty("output_config").GetProperty("format");
+            var output = body.GetProperty("output_config");
+            Assert.Equal("low", Text(output, "effort"));
+            var format = output.GetProperty("format");
             Assert.Equal("json_schema", Text(format, "type"));
             var schema = format.GetProperty("schema");
             Assert.Equal("object", Text(schema, "type"));
@@ -901,6 +1842,12 @@ public sealed class ClaudeProviderTests
             bool reads = properties.TryGetProperty("status", out _);
             bool classifies = properties.TryGetProperty("documentType", out _);
             Assert.True(reads || classifies);
+            Assert.Equal(
+                reads ? (classifies ? 4608 : 4096)
+                    : model == OpusModel ? 2048
+                    : 512,
+                body.GetProperty("max_tokens").GetInt32()
+            );
             string[] required = (reads, classifies) switch
             {
                 (true, true) => ["status", "text", "documentType", "boundary"],
@@ -909,7 +1856,7 @@ public sealed class ClaudeProviderTests
             };
             Assert.Equal(required, List(schema, "required").Select(x => x.GetString()));
             Assert.Equal(required, properties.EnumerateObject().Select(x => x.Name));
-            Assert.Equal(reads ? ReaderModel : ExpectedClassifierModel, model);
+            Assert.Equal(reads ? ExpectedReaderModel : ExpectedClassifierModel, model);
             Assert.Equal(
                 reads ? ReaderKey : ExpectedClassifierKey,
                 Assert.Single(request.Headers.GetValues("x-api-key"))
@@ -963,6 +1910,23 @@ public sealed class ClaudeProviderTests
                     reply = ClassifierResponse(++classifiers, state.RootElement);
                 }
             }
+            var textBlock = new { type = "text", text = reply.Output };
+            object[] content = reply.Content
+                ?? (
+                    model == OpusModel
+                        ?
+                        [
+                            new
+                            {
+                                type = "thinking",
+                                thinking = "",
+                                signature = "private-mock-signature",
+                            },
+                            new { type = "redacted_thinking", data = "private-mock-redacted-data" },
+                            textBlock,
+                        ]
+                        : [textBlock]
+                );
             return Json(
                 new
                 {
@@ -970,7 +1934,7 @@ public sealed class ClaudeProviderTests
                     role = "assistant",
                     model,
                     stop_reason = reply.Stop,
-                    content = new[] { new { type = "text", text = reply.Output } },
+                    content,
                 }
             );
         }

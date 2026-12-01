@@ -44,6 +44,10 @@ export class WorkflowManagerComponent {
   });
   cloneName = "";
   keywords = "";
+  private claudeReaderPin?: string;
+  private claudeClassifierPin?: string;
+  private resumeClaudeReader = false;
+  private resumeClaudeClassifier = false;
   files = signal<File[]>([]);
   pendingPreview = signal<{ files: File[]; entry: CatalogEntry; key: string } | null>(null);
   identifiers = ["load", "shipment", "order", "bol", "receipt", "mc", "dot", "trailer", "container", "chassis"];
@@ -53,19 +57,27 @@ export class WorkflowManagerComponent {
   availableReaders = computed(() => this.store.catalog().pageReaders.filter(reader =>
     this.editor()?.workflow?.mode === "live" || reader.id === "tesseract"));
   reader = computed(() => {
-    const workflow = this.editor()?.workflow;
-    return workflow ? pageReaderInfo(workflow, this.store.catalog().pageReaders, this.config()?.ocrConfigured === true) : null;
+    const entry = this.editor();
+    return entry?.workflow ? pageReaderInfo(entry.workflow, this.store.catalog().pageReaders, this.config()?.ocrConfigured === true, entry) : null;
   });
   classifier = computed(() => {
     const entry = this.editor();
     return entry?.workflow?.mode === "live" ? classifierInfo(entry.workflow, this.store.catalog().classifierProviders, entry) : null;
+  });
+  claudeModelIssues = computed(() => {
+    const reader = this.reader();
+    const classifier = this.classifier();
+    const issues: string[] = [];
+    if (reader?.claudeModel && !reader.claudeModel.available) issues.push(reader.text);
+    if (classifier?.claudeModel && !classifier.claudeModel.available) issues.push(classifier.status);
+    return issues;
   });
   bindingIssue = computed(() => {
     if (this.editor()?.classifierBindingNeedsRepair) return "Choose a classifier to replace the copied binding, then save the draft.";
     const workflow = this.editor()?.workflow;
     if (workflow?.providerProfile === "local" && !workflow.pageReader) return "Choose an explicit page reader for local keyword classification in Live mode.";
     const classifier = this.classifier();
-    return classifier && !classifier.modelMatches ? classifier.status : "";
+    return this.claudeModelIssues()[0] ?? (classifier && !classifier.modelMatches ? classifier.status : "");
   });
   entries = computed(() => this.store.catalog().entries.filter(e => e.kind === this.tab()));
   typeIds = computed(() => [...new Set(this.store.catalog().entries.filter(e => e.kind === "type").map(e => e.id))]);
@@ -102,7 +114,7 @@ export class WorkflowManagerComponent {
   markDirty() { this.editor.update(entry => entry ? { ...entry } : null); this.dirty.set(true); this.dirtyChanged.emit(true); this.notice.set(""); }
   private issuesForStep(step: number): string[] {
     const entry = this.editor();
-    if (!entry?.workflow) return [];
+    if (!entry?.workflow || entry.status !== "draft") return [];
     if (step === 0) {
       const issues = entry.name.trim() ? [] : ["Enter a workflow name."];
       if (entry.id && !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(entry.id)) issues.push("Use lowercase letters, numbers, hyphens or underscores for the ID.");
@@ -149,6 +161,10 @@ export class WorkflowManagerComponent {
   }
   private accept(entry: CatalogEntry, resetStep = true) {
     this.editor.set(normalizeEntry(entry)); this.isNew.set(false); this.resetDirty();
+    this.claudeReaderPin = undefined;
+    this.claudeClassifierPin = undefined;
+    this.resumeClaudeReader = false;
+    this.resumeClaudeClassifier = false;
     if (resetStep) this.step.set(entry.status === "draft" ? 0 : this.steps.length - 1);
     this.keywords = (entry.documentType?.keywords ?? []).join("\n");
     this.cloneName = `${entry.name} copy`;
@@ -185,27 +201,49 @@ export class WorkflowManagerComponent {
   chooseMode(mode: "simulation" | "live") {
     const entry = this.editor();
     const workflow = entry?.workflow;
-    if (!entry || !workflow) return;
+    if (!entry || !workflow || mode === workflow.mode) return;
     delete entry.classifierBindingNeedsRepair;
-    workflow.mode = mode;
-    if (mode === "simulation" && workflow.pageReader !== "tesseract") {
-      delete workflow.pageReader;
-      delete workflow.pageReaderModel;
+    if (mode === "simulation") {
+      // Keep unsaved Claude choices while switching between Live and Simulation.
+      this.resumeClaudeReader = workflow.pageReader === "claude";
+      this.resumeClaudeClassifier = workflow.providerProfile === "claude";
+      if (this.resumeClaudeReader) this.claudeReaderPin = workflow.pageReaderModel;
+      if (this.resumeClaudeClassifier) this.claudeClassifierPin = workflow.model;
+      if (workflow.pageReader !== "tesseract") {
+        delete workflow.pageReader;
+        delete workflow.pageReaderModel;
+      }
+    } else if (this.resumeClaudeReader) {
+      workflow.pageReader = "claude";
+      workflow.pageReaderModel = this.claudeReaderPin;
     }
-    workflow.providerProfile = mode === "simulation" ? "default" : "";
-    workflow.model = mode === "simulation" ? "local-simulation-1" : "";
+    workflow.mode = mode;
+    workflow.providerProfile = mode === "simulation" ? "default" : this.resumeClaudeClassifier ? "claude" : "";
+    workflow.model = mode === "simulation" ? "local-simulation-1" : this.resumeClaudeClassifier ? this.claudeClassifierPin ?? "" : "";
     this.markDirty();
   }
   chooseReader(id: string) {
-    const workflow = this.editor()?.workflow;
-    if (!workflow || this.locked()) return;
+    const entry = this.editor();
+    const workflow = entry?.workflow;
+    if (!entry || !workflow || this.locked()) return;
     const reader = this.availableReaders().find(candidate => candidate.id === id);
+    if (workflow.pageReader === "claude") this.claudeReaderPin = workflow.pageReaderModel;
+    if (workflow.mode === "simulation" && id) this.resumeClaudeReader = false;
     delete workflow.pageReader;
     delete workflow.pageReaderModel;
+    delete entry.pageReaderBindingUnavailable;
     if (reader) {
       workflow.pageReader = reader.id;
-      if (reader.model) workflow.pageReaderModel = reader.model;
+      const model = reader.id === "claude" ? this.claudeReaderPin : reader.model;
+      if (model) workflow.pageReaderModel = model;
     }
+    this.markDirty();
+  }
+  chooseReaderModel(model: string) {
+    const entry = this.editor();
+    if (!entry?.workflow || this.locked() || !this.reader()?.claudeModel?.models.includes(model)) return;
+    entry.workflow.pageReaderModel = model;
+    delete entry.pageReaderBindingUnavailable;
     this.markDirty();
   }
   chooseClassifier(id: string) {
@@ -214,9 +252,18 @@ export class WorkflowManagerComponent {
     if (!entry || workflow?.mode !== "live" || this.locked()) return;
     const provider = this.store.catalog().classifierProviders.find(p => p.id === id);
     if (!provider) return;
+    if (workflow.providerProfile === "claude" && workflow.model) this.claudeClassifierPin = workflow.model;
+    if (provider.id !== "custom" || workflow.providerProfile !== "custom") delete entry.classifierBindingUnavailable;
     workflow.providerProfile = provider.id;
-    workflow.model = provider.model;
+    workflow.model = provider.id === "claude" ? this.claudeClassifierPin ?? "" : provider.model;
     delete entry.classifierBindingNeedsRepair;
+    this.markDirty();
+  }
+  chooseClassifierModel(model: string) {
+    const entry = this.editor();
+    if (!entry?.workflow || this.locked() || !this.classifier()?.claudeModel?.models.includes(model)) return;
+    entry.workflow.model = model;
+    delete entry.classifierBindingUnavailable;
     this.markDirty();
   }
   toggleIdentifier(kind: string, required: boolean, checked: boolean) {
@@ -234,9 +281,16 @@ export class WorkflowManagerComponent {
     delete body.resolvedClassifierProvider;
     delete body.classifierBindingNeedsRepair;
     delete body.classifierBindingUnavailable;
+    delete body.pageReaderBindingUnavailable;
     if (!body.name.trim()) { this.error.set("Enter a name before saving."); return; }
     if (this.bindingIssue()) { this.error.set(this.bindingIssue()); return; }
-    if (body.workflow?.mode === "live") body.workflow.providerProfile = this.classifier()!.id!;
+    if (body.workflow?.mode === "live") {
+      const classifier = this.classifier()!;
+      body.workflow.providerProfile = classifier.id!;
+      if (classifier.claudeModel) body.workflow.model = classifier.claudeModel.model;
+      const readerModel = this.reader()?.claudeModel;
+      if (readerModel) body.workflow.pageReaderModel = readerModel.model;
+    }
     if (body.documentType) body.documentType.keywords = this.keywords.split(/\r?\n/).map(k => k.trim()).filter(Boolean);
     if (this.isNew() && !body.id.trim()) delete (body as Partial<CatalogEntry>).id;
     this.busy.set(true); this.error.set("");
@@ -260,7 +314,7 @@ export class WorkflowManagerComponent {
     finally { this.busy.set(false); }
   }
   async makeDefault() {
-    const entry = this.editor(); if (!entry || this.busy() || entry.status !== "published") return;
+    const entry = this.editor(); if (!entry || this.busy() || entry.status !== "published" || this.claudeModelIssues().length) return;
     this.busy.set(true); this.error.set("");
     try { await firstValueFrom(this.http.put<VersionRef>("/api/workflows/default", { id: entry.id, version: entry.version }, { headers: this.headers })); await this.store.load(); this.notice.set("Default workflow updated."); }
     catch (e) { this.error.set(apiError(e, "Could not change the default workflow.")); }

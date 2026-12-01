@@ -79,6 +79,33 @@ public sealed class OpenApiTests
                 }
             }
             var schemas = root.GetProperty("components").GetProperty("schemas");
+            foreach (var providerName in new[] { "ClassifierProviderInfo", "PageReaderInfo" })
+            {
+                var provider = schemas.GetProperty(providerName);
+                var models = provider.GetProperty("properties").GetProperty("models");
+                Assert.Equal("array", models.GetProperty("type").GetString());
+                Assert.Equal("string", models.GetProperty("items").GetProperty("type").GetString());
+                Assert.DoesNotContain(provider.GetProperty("required").EnumerateArray(), key =>
+                    key.GetString() == "models"
+                );
+            }
+            var workflowConfig = schemas.GetProperty("WorkflowConfig");
+            Assert.DoesNotContain(workflowConfig.GetProperty("required").EnumerateArray(), key =>
+                key.GetString() == "model"
+            );
+            Assert.True(
+                workflowConfig
+                    .GetProperty("properties")
+                    .GetProperty("model")
+                    .GetProperty("nullable")
+                    .GetBoolean()
+            );
+            Assert.True(
+                schemas
+                    .GetProperty("CatalogEntry")
+                    .GetProperty("properties")
+                    .TryGetProperty("pageReaderBindingUnavailable", out _)
+            );
             var packetSchema = schemas.GetProperty("PacketResponse");
             var packet = packetSchema.GetProperty("properties");
             Assert.True(packet.TryGetProperty("pages", out _));

@@ -1,0 +1,91 @@
+{
+  "schema": "paprika-signed-paperwork-labels/v1",
+  "language": "en",
+  "sources": [
+    {
+      "occurrence": 1,
+      "file": "01-pod-signed.png",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "pod",
+        "visibleFields": {"documentNumber": "POD-T101", "shipmentId": "000731"},
+        "scanDefect": "Clean raster control. No text layer.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "present", "nameReadability": "readable", "signerNameReadFromMark": "M. VALE", "printedName": "M. VALE", "notes": "Letter shapes in the signing area are individually readable, without using the printed name."},
+          {"role": "driver", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null}
+        ]
+      }]
+    },
+    {
+      "occurrence": 2,
+      "file": "02-pod-scrawl.png",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "pod",
+        "visibleFields": {"documentNumber": "POD-T102", "shipmentId": "000732"},
+        "scanDefect": "Readable raster; no defect outside the ambiguous penmanship.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "present", "nameReadability": "unreadable", "signerNameReadFromMark": null, "printedName": null, "notes": "Connected blue signing strokes are clearly visible; no defensible name can be read."},
+          {"role": "driver", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null}
+        ]
+      }]
+    },
+    {
+      "occurrence": 3,
+      "file": "03-pod-blank.png",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "pod",
+        "visibleFields": {"documentNumber": "POD-T103", "shipmentId": "000733"},
+        "scanDefect": "Readable raster; adjacent rectangular desk stamp.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null, "printedName": "S. QUILL", "notes": "Neither the printed name, the signature rule, nor the nearby desk-copy stamp is a signing stroke."},
+          {"role": "driver", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null}
+        ]
+      }]
+    },
+    {
+      "occurrence": 4,
+      "file": "04-pod-faint-fax.png",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "pod",
+        "visibleFields": {"documentNumber": "POD-T104", "shipmentId": "000734"},
+        "scanDefect": "Low-contrast noisy fax-style image and a horizontal smear through the recipient signing area; title and ID remain readable.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "unclear", "nameReadability": "unreadable", "signerNameReadFromMark": null, "printedName": null, "notes": "A faint stroke and transfer noise overlap. Do not infer signing or absence from this copy."},
+          {"role": "driver", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null}
+        ]
+      }]
+    },
+    {
+      "occurrence": 5,
+      "file": "05-bol-driver-only.png",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "bol",
+        "visibleFields": {"documentNumber": "BOL-T105", "shipmentId": "000735"},
+        "scanDefect": "Readable raster pickup copy.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null, "printedName": null},
+          {"role": "driver", "visibleMark": "present", "nameReadability": "unreadable", "signerNameReadFromMark": null, "notes": "Visible signing strokes are in the driver area only; the pickup mark does not show delivery."}
+        ]
+      }]
+    },
+    {
+      "occurrence": 6,
+      "file": "06-pod-phone.jpg",
+      "pages": [{
+        "pageNumber": 1,
+        "documentType": "pod",
+        "visibleFields": {"documentNumber": "POD-T106", "shipmentId": null},
+        "unobservableFields": ["shipmentId"],
+        "scanDefect": "Skewed phone-style image, uneven illumination, JPEG compression, and smeared and interrupted shipment digits.",
+        "signatureAreas": [
+          {"role": "deliveryRecipient", "visibleMark": "present", "nameReadability": "unreadable", "signerNameReadFromMark": null, "printedName": null},
+          {"role": "driver", "visibleMark": "absent", "nameReadability": "notApplicable", "signerNameReadFromMark": null}
+        ]
+      }]
+    }
+  ]
+}

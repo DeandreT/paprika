@@ -17,7 +17,7 @@ public sealed record WorkflowConfig(
     VersionRef Release,
     string Mode,
     string? ProviderProfile,
-    string Model,
+    string? Model,
     string Instructions,
     SplitPolicy DefaultSplit,
     string[] IdentifierKinds,
@@ -68,11 +68,16 @@ public sealed record CatalogEntry(
     )]
     public bool ClassifierBindingNeedsRepair { get; init; }
 
-    // A read projection only. Endpoint/model changes can invalidate a previously saved binding.
+    // Read projections only. Configuration changes can invalidate previously saved bindings.
     [System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
     )]
     public bool ClassifierBindingUnavailable { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+    )]
+    public bool PageReaderBindingUnavailable { get; init; }
 }
 
 public sealed record CreateCatalogRequest(
@@ -95,14 +100,26 @@ public sealed record WorkflowStats(
     int Corrections
 );
 
-public sealed record ClassifierProviderInfo(string Id, string Model, bool Configured);
+public sealed record ClassifierProviderInfo(string Id, string Model, bool Configured)
+{
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public string[]? Models { get; init; }
+}
 
 public sealed record PageReaderInfo(
     string Id,
     string? Model,
     bool Configured,
     string? Reason = null
-);
+)
+{
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public string[]? Models { get; init; }
+}
 
 public sealed record WorkflowCatalogResponse(
     CatalogEntry[] Entries,
@@ -414,11 +431,30 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     throw Invalid("The body must match the draft identity, version and status.");
                 if (
                     current.ClassifierBindingNeedsRepair
-                    && entry.Workflow
-                        is { Mode: "live", ProviderProfile: not ("jev" or "openai" or "custom") }
+                    && entry.Workflow is { Mode: "live" } repair
+                    && (
+                        repair.ProviderProfile is null or "default"
+                        || string.IsNullOrWhiteSpace(repair.Model)
+                    )
                 )
                     throw Invalid(
                         "Choose an explicit classifier provider and its approved model to repair this draft."
+                    );
+                if (
+                    entry.Workflow is { PageReader: "claude", PageReaderModel: null }
+                    && current.Workflow is { PageReader: "claude", PageReaderModel: { } readerPin }
+                    && !settings.AllowsClaudeReaderModel(readerPin)
+                )
+                    throw Invalid(
+                        "Choose an approved Claude page reader model to repair this draft."
+                    );
+                if (
+                    entry.Workflow is { ProviderProfile: "claude", Model: null }
+                    && current.Workflow is { ProviderProfile: "claude", Model: { } classifierPin }
+                    && !settings.AllowsClaudeClassifierModel(classifierPin)
+                )
+                    throw Invalid(
+                        "Choose an approved Claude classifier model to repair this draft."
                     );
                 entry = FreezeCapabilities(
                     c,
@@ -428,6 +464,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         ResolvedClassifierProvider = null,
                         ClassifierBindingNeedsRepair = false,
                         ClassifierBindingUnavailable = false,
+                        PageReaderBindingUnavailable = false,
                     }
                 );
                 entry = Validate(c, tx, entry, false);
@@ -495,7 +532,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 var saved = current with { Version = maximum + 1, Revision = 1, Status = "draft" };
                 saved = Validate(c, tx, saved, false, copyStoredBinding: true);
                 Insert(c, tx, saved);
-                return saved;
+                return ProjectBindings(saved);
             }
         );
 
@@ -516,7 +553,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 // Unknown is a reserved fallback identity; cloning it creates an ordinary configurable type.
                 saved = Validate(c, tx, saved, false, copyStoredBinding: true);
                 Insert(c, tx, saved);
-                return saved;
+                return ProjectBindings(saved);
             }
         );
 
@@ -528,6 +565,17 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 var entry = Get(c, tx, "workflow", reference.Id, reference.Version);
                 if (entry.Status != "published")
                     throw Conflict("The default workflow must be published.");
+                if (
+                    entry.Workflow is { Mode: "live" } live
+                    && settings.UnavailableClaudeStage(
+                        live.PageReader,
+                        live.PageReaderModel,
+                        live.ProviderProfile,
+                        live.Model
+                    )
+                        is { } stage
+                )
+                    throw Invalid(Settings.ClaudePinnedModelUnavailable(stage));
                 SaveSetting(c, tx, "default", reference);
                 return reference;
             }
@@ -614,7 +662,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             "",
             config.Mode,
             config.ProviderProfile!, // explicit for live; validated as "default" for simulation
-            config.Model,
+            config.Model!, // required in every accepted workflow
             config.Instructions,
             config.DefaultSplit,
             config.IdentifierKinds,
@@ -671,7 +719,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             throw Invalid("Only fixed split policy accepts a page count other than one.");
     }
 
-    private static void Text(string value, string label, int max, bool required = false)
+    private static void Text(string? value, string label, int max, bool required = false)
     {
         if (value is null || value.Length > max || (required && string.IsNullOrWhiteSpace(value)))
             throw Invalid(
@@ -828,12 +876,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 workflow.ProviderProfile,
                 workflow.Model
             );
-            if (workflow.Model != settings.ClassifierModel(provider))
-                throw Invalid(
-                    $"Model must match the approved model for the {provider} classifier."
-                );
-            if (provider == "claude" && !Settings.IsSupportedClaudeModel(workflow.Model))
-                throw Invalid("The Claude classifier requires an approved exact Claude model.");
+            settings.RequireApprovedClassifierModel(provider, workflow.Model);
             if (provider == "jev-image" && !Settings.IsSupportedJevImageModel(workflow.Model))
                 throw Invalid(
                     "The Jev image classifier requires an approved exact Jev vision model."
@@ -866,6 +909,10 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         }
         catch (WorkflowException) when (copyStoredBinding)
         {
+            // This is a current allowlist check, not a binding that requires a new
+            // save if the deployment restores admission for the exact model.
+            if (workflow.ProviderProfile == "claude")
+                return entry;
             // Keep the stored values for the editor. Only a subsequent valid edit can clear this flag.
             return entry with { ClassifierBindingNeedsRepair = true };
         }
@@ -933,10 +980,19 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
             case "workflow":
                 if (entry.Workflow is not { } workflow)
                     throw Invalid("Workflow configuration is required.");
+                if (workflow is { Mode: "live", ProviderProfile: "claude", Model: null })
+                    workflow = workflow with { Model = settings.ClaudeClassifierModel };
                 ValidateWorkflow(workflow);
-                if (workflow.PageReader is "openai" or "claude" && !copyStoredBinding)
+                if (workflow.PageReader == "claude" && !copyStoredBinding)
                 {
-                    var approvedModel = settings.PageReaderModel(workflow.PageReader);
+                    var model = workflow.PageReaderModel ?? settings.ClaudeReaderModel;
+                    if (!settings.AllowsClaudeReaderModel(model))
+                        throw Invalid("Choose an approved Claude page reader model.");
+                    workflow = workflow with { PageReaderModel = model };
+                }
+                if (workflow.PageReader == "openai" && !copyStoredBinding)
+                {
+                    var approvedModel = settings.OpenAiReadModel;
                     if (
                         string.IsNullOrWhiteSpace(approvedModel)
                         || workflow.PageReaderModel is not null
@@ -944,13 +1000,6 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     )
                         throw Invalid(
                             "The page reader model must match the approved server model."
-                        );
-                    if (
-                        workflow.PageReader == "claude"
-                        && !Settings.IsSupportedClaudeModel(approvedModel)
-                    )
-                        throw Invalid(
-                            "The Claude page reader requires an approved exact Claude model."
                         );
                     workflow = workflow with { PageReaderModel = approvedModel };
                 }
@@ -999,20 +1048,34 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
         return entry;
     }
 
-    private CatalogEntry ProjectClassifierBinding(CatalogEntry entry)
+    private CatalogEntry ProjectBindings(CatalogEntry entry)
     {
-        if (
-            entry.Status is "draft" or "published"
-            && entry.Workflow is { Mode: "live", ProviderProfile: "custom" } custom
-        )
-            return entry with
+        if (entry.Workflow is not { Mode: "live" } live)
+            return entry;
+        if (entry.Status is "draft" or "published")
+        {
+            bool draft = entry.Status == "draft";
+            entry = entry with
             {
-                ClassifierBindingUnavailable = !CustomBindingMatches(
-                    custom.ClassifierBindingHash,
-                    settings.CustomClassifierBindingHash
-                ),
+                PageReaderBindingUnavailable =
+                    live.PageReader == "claude"
+                    && !settings.AllowsClaudeReaderModel(
+                        live.PageReaderModel ?? (draft ? settings.ClaudeReaderModel : null)
+                    ),
+                ClassifierBindingUnavailable = live.ProviderProfile switch
+                {
+                    "custom" => !CustomBindingMatches(
+                        live.ClassifierBindingHash,
+                        settings.CustomClassifierBindingHash
+                    ),
+                    "claude" => !settings.AllowsClaudeClassifierModel(
+                        live.Model ?? (draft ? settings.ClaudeClassifierModel : null)
+                    ),
+                    _ => false,
+                },
             };
-        if (entry.Workflow is not { Mode: "live", ProviderProfile: null or "default" } live)
+        }
+        if (live.ProviderProfile is not (null or "default"))
             return entry;
         try
         {
@@ -1141,7 +1204,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                     classifierProviders.Add("jev-image");
                 var tesseract = settings.Tesseract.Availability();
                 return new WorkflowCatalogResponse(
-                    entries.Select(ProjectClassifierBinding).ToArray(),
+                    entries.Select(ProjectBindings).ToArray(),
                     Default(c, tx),
                     [.. PolicyModes],
                     ["default"],
@@ -1154,14 +1217,29 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         new(TesseractPageReader.Id, null, tesseract.Configured, tesseract.Reason),
                         new("azure", null, settings.AzureOcrConfigured),
                         new("openai", settings.OpenAiReadModel, settings.OpenAiConfigured),
-                        new("claude", settings.ClaudeReaderModel, settings.ClaudeReaderConfigured),
+                        new(
+                            "claude",
+                            Settings.IsSupportedClaudeModel(settings.ClaudeReaderModel)
+                                ? settings.ClaudeReaderModel
+                                : null,
+                            settings.ClaudeReaderConfigured
+                        )
+                        {
+                            Models = settings.ClaudeReaderModels,
+                        },
                     ],
                     ClassifierProviders = classifierProviders
                         .Select(id => new ClassifierProviderInfo(
                             id,
-                            settings.ClassifierModel(id),
+                            id == "claude"
+                            && !Settings.IsSupportedClaudeModel(settings.ClaudeClassifierModel)
+                                ? ""
+                                : settings.ClassifierModel(id),
                             settings.ClassifierReady(id)
-                        ))
+                        )
+                        {
+                            Models = id == "claude" ? settings.ClaudeClassifierModels : null,
+                        })
                         .ToArray(),
                 };
             }
@@ -1392,7 +1470,7 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 "",
                 mode,
                 "default",
-                config.Model,
+                config.Model!, // OriginalConfig always supplies a model.
                 config.Instructions,
                 config.DefaultSplit,
                 config.IdentifierKinds,

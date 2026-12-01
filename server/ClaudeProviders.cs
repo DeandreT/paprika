@@ -7,12 +7,23 @@ namespace paprika;
 
 public sealed partial class Settings
 {
-    private const string DefaultClaudeModel = "claude-haiku-4-5-20251001";
+    internal const string ClaudeHaikuModel = "claude-haiku-5-5";
+    internal const string ClaudeSonnetModel = "claude-sonnet-5-5";
+    internal const string ClaudeOpusModel = "claude-opus-5-5";
     private const string ClaudePrefix = "paprika:Anthropic:";
+    private static readonly string[] SupportedClaudeModels =
+    [
+        ClaudeHaikuModel,
+        ClaudeSonnetModel,
+        ClaudeOpusModel,
+    ];
 
-    public string ClaudeReaderModel => config[ClaudePrefix + "ReaderModel"] ?? DefaultClaudeModel;
+    public string ClaudeReaderModel => config[ClaudePrefix + "ReaderModel"] ?? ClaudeHaikuModel;
     public string ClaudeClassifierModel =>
-        config[ClaudePrefix + "ClassifierModel"] ?? DefaultClaudeModel;
+        config[ClaudePrefix + "ClassifierModel"] ?? ClaudeHaikuModel;
+
+    internal static bool IsSupportedClaudeModel(string model) =>
+        SupportedClaudeModels.Contains(model);
 
     private string ClaudeKey =>
         config[ClaudePrefix + "ApiKey"] ?? config["ANTHROPIC_API_KEY"] ?? "";
@@ -21,12 +32,51 @@ public sealed partial class Settings
     internal string ClaudeClassifierKey => config[ClaudePrefix + "ClassifierApiKey"] ?? ClaudeKey;
 
     public bool ClaudeReaderConfigured =>
-        IsSupportedClaudeModel(ClaudeReaderModel) && IsValidClaudeKey(ClaudeReaderKey);
+        ClaudeReaderModels.Length > 0 && IsValidClaudeKey(ClaudeReaderKey);
     public bool ClaudeClassifierConfigured =>
-        IsSupportedClaudeModel(ClaudeClassifierModel) && IsValidClaudeKey(ClaudeClassifierKey);
+        ClaudeClassifierModels.Length > 0 && IsValidClaudeKey(ClaudeClassifierKey);
 
-    internal static bool IsSupportedClaudeModel(string? model) =>
-        model is DefaultClaudeModel or "claude-sonnet-4-6" or "claude-opus-4-6";
+    internal string[] ClaudeReaderModels =>
+        AllowedClaudeModels("ReaderAllowedModels", ClaudeReaderModel);
+    internal string[] ClaudeClassifierModels =>
+        AllowedClaudeModels("ClassifierAllowedModels", ClaudeClassifierModel);
+
+    internal bool AllowsClaudeReaderModel(string? model) => ClaudeReaderModels.Contains(model);
+
+    internal bool AllowsClaudeClassifierModel(string? model) =>
+        ClaudeClassifierModels.Contains(model);
+
+    internal string? UnavailableClaudeStage(
+        string? pageReader,
+        string? readerModel,
+        string? classifier,
+        string? classifierModel
+    ) =>
+        pageReader == "claude" && !AllowsClaudeReaderModel(readerModel) ? "reader"
+        : classifier == "claude" && !AllowsClaudeClassifierModel(classifierModel) ? "classifier"
+        : null;
+
+    internal static string ClaudePinnedModelUnavailable(string stage) =>
+        $"The pinned Claude {stage} model is unavailable. Select a current model in a new workflow version or restore access to the pinned model if it is still supported.";
+
+    private string[] AllowedClaudeModels(string setting, string defaultModel)
+    {
+        // An explicitly invalid stage default must not silently enable the stage.
+        if (!IsSupportedClaudeModel(defaultModel))
+            return [];
+        var section = config.GetSection(ClaudePrefix + setting);
+        var entries = section.GetChildren().ToArray();
+        if (section.Value is null && entries.Length == 0)
+            return [.. SupportedClaudeModels];
+        if (section.Value is not null && entries.Length > 0)
+            return [];
+        var allowed = section.Value is { } list
+            ? list.Split(',', StringSplitOptions.TrimEntries)
+            : entries.Select(entry => entry.Value).ToArray();
+        if (!allowed.All(model => SupportedClaudeModels.Contains(model)))
+            return [];
+        return SupportedClaudeModels.Where(model => allowed.Contains(model)).ToArray();
+    }
 
     internal static bool IsValidClaudeKey(string key) =>
         key.Length is > 0 and <= 1024 && key.All(c => c is >= '!' and <= '~');
@@ -112,6 +162,21 @@ public sealed partial class Providers
         + workflow.Instructions
         + "\n\nPublished type criteria:\n"
         + JsonSerializer.Serialize(criteria);
+
+    internal void CheckClaudePins(WorkflowSnapshot workflow)
+    {
+        if (
+            workflow.Mode == "live"
+            && settings.UnavailableClaudeStage(
+                workflow.PageReader,
+                workflow.PageReaderModel,
+                workflow.ProviderProfile,
+                workflow.Model
+            )
+                is { } stage
+        )
+            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable(stage));
+    }
 
     internal async Task<string> ClaudeReadPage(
         Packet packet,
@@ -216,13 +281,11 @@ public sealed partial class Providers
         if (
             workflow.PageReader != "claude"
             || workflow.PageReaderModel != requestedModel
-            || settings.ClaudeReaderModel != requestedModel
+            || !settings.AllowsClaudeReaderModel(requestedModel)
         )
-            throw new ClaudeStageException(
-                "The pinned Claude reader model is unavailable. Restore its configuration or select a new workflow version."
-            );
+            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable("reader"));
         var key = settings.ClaudeReaderKey;
-        RequireClaudeStage(packet, requestedModel, key, "reader");
+        RequireClaudeStage(packet, key, "reader");
         return key;
     }
 
@@ -341,7 +404,7 @@ public sealed partial class Providers
             requestedModel,
             key,
             "classifier",
-            512,
+            requestedModel == Settings.ClaudeOpusModel ? 2048 : 512,
             instructions,
             [new { type = "text", text = state }],
             ClaudeSchema(fields),
@@ -367,13 +430,11 @@ public sealed partial class Providers
         if (
             workflow.ProviderProfile != "claude"
             || workflow.Model != requestedModel
-            || settings.ClaudeClassifierModel != requestedModel
+            || !settings.AllowsClaudeClassifierModel(requestedModel)
         )
-            throw new ClaudeStageException(
-                "The pinned Claude classifier model is unavailable. Restore its configuration or select a new workflow version."
-            );
+            throw new ClaudeStageException(Settings.ClaudePinnedModelUnavailable("classifier"));
         var key = settings.ClaudeClassifierKey;
-        RequireClaudeStage(packet, requestedModel, key, "classifier");
+        RequireClaudeStage(packet, key, "classifier");
         return key;
     }
 
@@ -408,14 +469,12 @@ public sealed partial class Providers
         return (choice, null, sameSource ? boundary : 1, requestedModel);
     }
 
-    private static void RequireClaudeStage(Packet packet, string model, string key, string stage)
+    private static void RequireClaudeStage(Packet packet, string key, string stage)
     {
         if (packet.Mode != "live" || packet.EffectiveWorkflow.Mode != "live")
             throw new ClaudeStageException(
                 $"The Claude {stage} requires an explicitly selected Live workflow."
             );
-        if (!Settings.IsSupportedClaudeModel(model))
-            throw new ClaudeStageException($"The Claude {stage} model is not supported.");
         if (!Settings.IsValidClaudeKey(key))
             throw new ClaudeStageException(
                 $"The Claude {stage} requires configured Anthropic credentials."
@@ -434,14 +493,23 @@ public sealed partial class Providers
         CancellationToken ct
     )
     {
+        // Sonnet rejects disabled thinking; Opus always thinks. Keep one-turn
+        // calls bounded without requesting any reasoning text or tool use.
+        object thinking = model switch
+        {
+            Settings.ClaudeHaikuModel => new { type = "disabled" },
+            Settings.ClaudeSonnetModel => new { type = "between_tools" },
+            Settings.ClaudeOpusModel => new { type = "adaptive", display = "omitted" },
+            _ => throw new ClaudeStageException($"The Claude {stage} model is not supported."),
+        };
         var body = new
         {
             model,
             max_tokens = maxTokens,
             system,
-            thinking = new { type = "disabled" },
+            thinking,
             messages = new[] { new { role = "user", content } },
-            output_config = new { format = new { type = "json_schema", schema } },
+            output_config = new { effort = "low", format = new { type = "json_schema", schema } },
         };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
@@ -509,10 +577,26 @@ public sealed partial class Providers
                 if (
                     !result.TryGetProperty("content", out var blocks)
                     || blocks.ValueKind != JsonValueKind.Array
-                    || blocks.GetArrayLength() != 1
-                    || ClaudeString(blocks[0], "type") != "text"
-                    || ClaudeString(blocks[0], "text") is not { } text
                 )
+                    throw InvalidClaudeResult(stage);
+                string? text = null;
+                foreach (var block in blocks.EnumerateArray())
+                {
+                    if (text is not null)
+                        throw InvalidClaudeResult(stage);
+                    switch (ClaudeString(block, "type"))
+                    {
+                        case "thinking":
+                        case "redacted_thinking":
+                            continue;
+                        case "text":
+                            text = ClaudeString(block, "text") ?? throw InvalidClaudeResult(stage);
+                            break;
+                        default:
+                            throw InvalidClaudeResult(stage);
+                    }
+                }
+                if (text is null)
                     throw InvalidClaudeResult(stage);
                 using var structured = JsonDocument.Parse(text, ClaudeJson);
                 return structured.RootElement.Clone();

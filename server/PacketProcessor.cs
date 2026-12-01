@@ -39,11 +39,15 @@ public sealed class PacketProcessor(
         try
         {
             token.ThrowIfCancellationRequested();
+            var workflow = packet.EffectiveWorkflow;
+            // Check the whole Claude binding before any reader or classifier, including
+            // when a resumed run already has checkpoints from one or both stages.
+            providers.CheckClaudePins(workflow);
             packet.Status = "processing";
             packet.Error = null;
             packet.Processing = new("reading", packet.Processing?.Model);
             store.Save(packet);
-            if (packet.EffectiveWorkflow.PageReader is { } explicitReader)
+            if (workflow.PageReader is { } explicitReader)
                 await ReadExplicitAsync(packet, explicitReader, token);
             else if (packet.Mode == "live")
             {

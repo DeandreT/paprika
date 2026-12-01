@@ -8,19 +8,34 @@ export const refKey = (ref: VersionRef | null | undefined) => ref ? `${ref.id}@$
 export const classifierNames: Record<ClassifierId, string> = { jev: "Jev", openai: "OpenAI Decisions", custom: "Self-hosted classifier", claude: "Claude", local: "Local keyword rules", "jev-image": "Jev (page image)" };
 export const pageReaderNames: Record<PageReaderId, string> = { tesseract: "Tesseract (English, local)", azure: "Azure Document Intelligence", openai: "OpenAI vision", claude: "Claude vision" };
 type Binding = Pick<WorkflowConfig, "providerProfile" | "model" | "mode">;
-type BindingProjection = Pick<CatalogEntry, "resolvedClassifierProvider" | "classifierBindingUnavailable">;
+type BindingProjection = Pick<CatalogEntry, "resolvedClassifierProvider" | "classifierBindingUnavailable" | "status">;
 const isLegacyClassifierId = (id: unknown): id is LegacyClassifierId => id === "jev" || id === "openai";
 const isClassifierId = (id: unknown): id is ClassifierId =>
   isLegacyClassifierId(id) || id === "custom" || id === "claude" || id === "local" || id === "jev-image";
 const isPageReaderId = (id: unknown): id is PageReaderId =>
   id === "tesseract" || id === "azure" || id === "openai" || id === "claude";
 
-export function pageReaderInfo(workflow: WorkflowConfig, readers: PageReaderInfo[], automaticReady: boolean) {
+function claudeModelSelection(provider: PageReaderInfo | ClassifierProvider | undefined, pin: string | undefined, draft: boolean, blocked = false) {
+  const defaultModel = provider?.model || "";
+  const models = provider?.models ?? [];
+  const model = pin || (draft && models.includes(defaultModel) ? defaultModel : "");
+  return { defaultModel, models, model, providerAvailable: !!provider, available: !blocked && models.includes(model) };
+}
+
+export function pageReaderInfo(workflow: WorkflowConfig, readers: PageReaderInfo[], automaticReady: boolean, entry: Pick<CatalogEntry, "status" | "pageReaderBindingUnavailable">) {
   if (!workflow.pageReader) return workflow.mode === "simulation"
     ? { ready: true, text: "Local PDF text. Scanned pages and images go to review." }
     : { ready: automaticReady, text: automaticReady ? "OCR configured (automatic)" : "OCR provider needs configuration." };
   const reader = readers.find(candidate => candidate.id === workflow.pageReader);
   const name = pageReaderNames[workflow.pageReader];
+  if (workflow.pageReader === "claude") {
+    const claudeModel = claudeModelSelection(reader, workflow.pageReaderModel, entry.status === "draft", entry.pageReaderBindingUnavailable);
+    const { model, available } = claudeModel;
+    const label = model ? `${name} · ${model}` : name;
+    if (!available) return { ready: false, claudeModel, text: `${label} · ${model ? "Pinned model unavailable" : "Choose an approved reader model"}` };
+    if (!reader?.configured) return { ready: false, claudeModel, text: `${label} · Not configured` };
+    return { ready: true, claudeModel, text: label };
+  }
   if (!reader?.configured) return { ready: false, text: reader?.reason || `${name} needs server configuration.` };
   if ((reader.model || undefined) !== workflow.pageReaderModel)
     return { ready: false, text: `${name}: pinned reader model unavailable.` };
@@ -34,14 +49,18 @@ export function classifierInfo(workflow: Binding, providers: ClassifierProvider[
   const id = isClassifierId(profile) ? profile
     : (profile === "default" || profile == null) && isLegacyClassifierId(resolvedLegacy) ? resolvedLegacy : undefined;
   const provider = providers.find(p => p.id === id);
-  const modelMatches = !!provider && provider.model === workflow.model && !!workflow.model;
+  const claudeModel = id === "claude"
+    ? claudeModelSelection(provider, workflow.model, projection.status === "draft", projection.classifierBindingUnavailable)
+    : undefined;
+  const model = claudeModel?.model ?? workflow.model;
+  const modelMatches = claudeModel?.available ?? (!!provider && provider.model === model && !!model);
   const bindingUnavailable = id === "custom" && projection.classifierBindingUnavailable === true;
-  const ready = modelMatches && provider.configured && !bindingUnavailable;
+  const ready = modelMatches && provider?.configured === true && !bindingUnavailable;
   const name = id ? classifierNames[id] : "Unresolved classifier";
-  const status = !workflow.model ? "Choose a classifier to pin its model."
-    : !id ? `${name} · ${workflow.model}. This model needs an explicit provider.`
-    : `${name} · ${workflow.model} · ${!modelMatches ? "Pinned model unavailable" : bindingUnavailable ? "Pinned endpoint unavailable" : ready ? "Configured" : "Not configured"}`;
-  return { id, name, provider, modelMatches, bindingUnavailable, ready, status };
+  const status = !model ? claudeModel ? "Choose an approved Claude classifier model." : "Choose a classifier to pin its model."
+    : !id ? `${name} · ${model}. This model needs an explicit provider.`
+    : `${name} · ${model} · ${!modelMatches ? "Pinned model unavailable" : bindingUnavailable ? "Pinned endpoint unavailable" : ready ? "Configured" : "Not configured"}`;
+  return { id, name, provider, claudeModel, modelMatches, bindingUnavailable, ready, status };
 }
 export const apiError = (error: unknown, fallback: string) => {
   const body = error instanceof HttpErrorResponse ? error.error : null;

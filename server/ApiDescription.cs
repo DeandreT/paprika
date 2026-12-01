@@ -142,6 +142,17 @@ public static class ApiDescription
                         digest.Description =
                             "SHA-256 of the entire frozen workflow, as recorded on extraction runs.";
                     }
+                    if (context.JsonTypeInfo.Type == typeof(WorkflowConfig))
+                    {
+                        // Only an explicit Claude classifier can resolve a missing model.
+                        schema.Required?.Remove("model");
+                        if (
+                            schema.Properties?.TryGetValue("model", out var model) == true
+                            && model is OpenApiSchema classifierModel
+                        )
+                            classifierModel.Description =
+                                "Exact classifier model ID. Omit or use null only for an explicit Claude classifier to use its allowed server default.";
+                    }
                     return Task.CompletedTask;
                 }
             );

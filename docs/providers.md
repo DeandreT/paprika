@@ -13,7 +13,7 @@ In a Live workflow, choose the page reader and classifier separately. Classifier
 | Jev | `paprika__JevApiKey` | `paprika__JevModel` (`jev-latest`) |
 | [Jev image](jev-image.md) | `paprika__JevApiKey` | `paprika__JevImageModel` (explicit supported image model) |
 | OpenAI Decisions | `paprika__OpenAiApiKey` or `OPENAI_API_KEY` | `paprika__OpenAiModel` (`gpt-6-luna`) |
-| [Claude](claude.md) | `ANTHROPIC_API_KEY` or `paprika__Anthropic__ClassifierApiKey` | `paprika__Anthropic__ClassifierModel` |
+| [Claude](claude.md) | `ANTHROPIC_API_KEY` or `paprika__Anthropic__ClassifierApiKey` | Choose an approved model in the editor (`paprika__Anthropic__ClassifierModel` sets the default) |
 | Self-hosted | `paprika__CustomClassifier__ApiKey` | `paprika__CustomClassifier__Model` (required) |
 | Local rules | None; select a page reader explicitly | `local-simulation-1` |
 
