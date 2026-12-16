@@ -27,6 +27,17 @@ public sealed class Packet
     public bool TestRun { get; set; }
     public WorkflowSelection? IntakeSelection { get; set; }
 
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+    )]
+    public bool MailboxReviewRequired { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public long? MailboxReceiptSequence { get; set; }
+    internal GraphSubmission? MailboxSubmission { get; init; }
+
     [System.Text.Json.Serialization.JsonIgnore]
     public WorkflowSnapshot EffectiveWorkflow => Workflow ?? WorkflowRegistry.Legacy(Mode);
 }

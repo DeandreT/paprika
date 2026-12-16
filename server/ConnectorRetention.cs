@@ -5,7 +5,8 @@ namespace paprika;
 public sealed class ConnectorRetentionParticipant : IOperationsRetentionParticipant
 {
     public string Name => "connectors";
-    public string[] Tables => ["connector_jobs"];
+    public string[] Tables =>
+        ["connector_jobs", "mailbox_sync", "mailbox_receipts", "mailbox_content"];
 
     public string[] Blockers(
         SqliteConnection connection,

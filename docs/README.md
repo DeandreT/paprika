@@ -17,6 +17,7 @@ For reviewers: [upload, review, approve and export a packet](classification-guid
 ## Integrate a client
 
 - [Use the packet API and OpenAPI](api.md) for upload, polling, review and download. To manage workflow definitions, use the [catalog API](workflows-contract.md#catalog).
+- [Import attachments from a Microsoft 365 shared mailbox](graph-mailbox.md), check sync progress and reconcile repeated files.
 - [Configure reference lookups, folder imports and deliveries](connectors-platform.md). When receiving an approved ZIP, [read the field contract and try the synthetic handoff](approved-fields.md).
 - [Implement the self-hosted classifier HTTP contract](providers.md#version-1-http-contract) to serve page predictions from your own model.
 

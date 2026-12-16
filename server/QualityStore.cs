@@ -111,6 +111,8 @@ public sealed class QualityStore
             )
         )
             items.Add(new("packet", packet.Id, "AI-extracted fields require human approval."));
+        if (packet.MailboxReviewRequired)
+            items.Add(new("packet", packet.Id, "Mailbox documents require human approval."));
         if (packet.TestRun || packet.Mode == "demo" || policy.SyntheticEvaluation)
             items.Add(
                 new(

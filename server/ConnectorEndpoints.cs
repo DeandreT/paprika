@@ -8,6 +8,7 @@ public static class ConnectorEndpoints
     {
         services.AddSingleton<ConnectorCatalog>();
         services.AddSingleton<ConnectorIntake>();
+        services.AddGraphMailbox();
         services.AddSingleton<ConnectorDeliveryStore>();
         services.AddHostedService<ConnectorWorker>();
         services.AddSingleton<IOperationsRetentionParticipant, ConnectorRetentionParticipant>();
@@ -16,6 +17,7 @@ public static class ConnectorEndpoints
 
     public static IEndpointRouteBuilder MapConnectorPlatform(this IEndpointRouteBuilder app)
     {
+        app.MapGraphMailbox();
         var api = app.MapGroup("/api/connectors").WithTags("Connectors");
         api.MapGet("/", (ConnectorCatalog catalog) => TypedResults.Ok(catalog.All()))
             .WithName("ListConnectors")
