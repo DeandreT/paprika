@@ -220,6 +220,8 @@ public sealed class Store
         {
             return (null, ex.Code, ex.Message);
         }
+        // A lost acknowledgement must never orphan the source receipt or queue a second packet.
+        packet.MailboxSubmission?.Accept(c, tx, packet);
         PacketArtifacts.PublishOriginals(packet);
         q.CommandText = "INSERT INTO packets VALUES($id,$json)";
         q.Parameters.AddWithValue("$id", packet.Id);
@@ -406,6 +408,8 @@ public sealed class Store
             Workflow = workflow.Mode == "demo" ? WorkflowRegistry.Legacy("simulation") : workflow,
             TestRun = selection?.TestRun ?? parent.TestRun,
             IntakeSelection = selection ?? parent.IntakeSelection,
+            MailboxReviewRequired = parent.MailboxReviewRequired,
+            MailboxReceiptSequence = parent.MailboxReceiptSequence,
             ParentPacketId = parent.Id,
             RunNumber = parent.RunNumber + 1,
         };
@@ -443,6 +447,8 @@ public sealed class Store
             p.Audit.Add(
                 new(DateTimeOffset.UtcNow, "new run from original source bytes", p.Revision)
             );
+            if (p.MailboxReceiptSequence is { } sequence)
+                GraphMailboxLedger.RestoreHints(c, tx, sequence, p);
             PacketArtifacts.PublishOriginals(p);
             q.Parameters.Clear();
             q.CommandText = "INSERT INTO packets VALUES($id,$json)";

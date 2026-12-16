@@ -31,7 +31,7 @@ public sealed class ConnectorCatalog(IConfiguration configuration)
             .Select(s => new ConnectorInfo(
                 s.Key,
                 s["Kind"] ?? "",
-                true,
+                s["Kind"] != "graphMailbox" || GraphMailboxOptions.Enabled(s),
                 s["Kind"] == "httpDelivery"
             ))
             .ToArray();

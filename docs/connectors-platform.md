@@ -57,6 +57,10 @@ Configure `paprika:Connectors:<connector-id>` using the server configuration pro
 
 An optional `BearerToken` is read only when sending a request. Catalog responses return IDs/kinds only: no root, URL or credential. Configured HTTPS URLs are limited to 2,048 characters, cannot contain userinfo/fragments, and are not taken from request bodies. HTTP is permitted only for loopback test services. Redirects, cookies and proxies are disabled. Restrict configuration access and network egress to approved services. Endpoint/root changes invalidate queued jobs via a non-secret destination binding hash; credential rotation does not change delivery identity.
 
+## Microsoft Graph shared mailbox intake
+
+[Configure a read-only mailbox, sync a folder and review receipts](graph-mailbox.md). This connector is disabled by default. It uses a server-selected published workflow and requires human review before release.
+
 ## Explicit folder intake
 
 `POST /api/connectors/{id}/import` takes `{ workflowId?, workflowVersion?, testRun }`. It scans only the configured root (no request path, no recursion), examines at most 101 directory entries and imports at most 100 files. PDF/PNG/JPEG files are bounded to 20 MiB each and pass the existing file validator. Reparse roots/ancestors and reparse files are rejected. Imports copy accepted original bytes into packet storage and reuse the normal `Store.Accept`/processing pipeline. Content/name/workflow-selection fingerprints provide durable intake deduplication. Inputs are not moved or deleted. Invalid files produce a rejected item; successful items return packet IDs.
