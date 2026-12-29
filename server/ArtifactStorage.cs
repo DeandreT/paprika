@@ -162,7 +162,14 @@ internal sealed class ArtifactStorage
             return path; // Staging and legacy/local authoritative originals retain the original layout.
         if (s.ArtifactProvider == "filesystem")
         {
-            Verify(Pdfs.SourceHash(path), s.Sha256);
+            try
+            {
+                Verify(Pdfs.SourceHash(path), s.Sha256);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                throw Unavailable();
+            }
             return path;
         }
         if (s.ArtifactProvider != "azureblob")

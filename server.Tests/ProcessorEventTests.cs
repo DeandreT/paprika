@@ -159,6 +159,73 @@ public sealed class ProcessorEventTests : IDisposable
         Assert.Null(EventStore.Page(store, new(client.Id, []), packet.Id, 0, 1));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestartUpgradesPendingHoldTriggerWithoutReplayingHistory(bool enabled)
+    {
+        var packet = Submit(true);
+        using var receiver = new Receiver(204);
+        Assert.True(await NotificationWorker.DispatchAsync(store, default, receiver));
+        packet.Status = "review";
+        store.Save(packet);
+        var hold = new ClarificationDecision(2, "Check order.", "reviewer", clock.Now);
+        packet.Clarification = new(hold);
+        packet.Revision = 2;
+        store.Save(packet);
+
+        // Reproduce the old trigger's pending-hold branch for an edit before upgrade.
+        using var db = store.Open();
+        using var q = db.CreateCommand();
+        q.CommandText = """
+            DROP TRIGGER processor_transition;
+            CREATE TRIGGER processor_transition AFTER UPDATE OF json ON packets
+            WHEN NEW.json->>'$.clarification' IS NOT NULL
+              AND NEW.json->>'$.clarification.resolution' IS NULL
+            BEGIN
+                INSERT INTO processor_events(packet_id,sequence,revision,kind,status,binding,delivery,due)
+                SELECT NEW.id,sequence+1,NEW.json->>'$.revision','held','review',binding,'pending',0
+                FROM processor_events WHERE packet_id=NEW.id ORDER BY sequence DESC LIMIT 1;
+            END;
+            """;
+        q.ExecuteNonQuery();
+        packet.Revision = 3;
+        store.Save(packet);
+        var history = EventStore.Page(store, client, packet.Id, 0, 50)!.Items;
+        Assert.Equal("delivered", history[0].Delivery);
+        Assert.Equal("held", history[^1].Event.Kind);
+        Assert.Equal(3, history[^1].Event.Revision);
+
+        config["paprika:Processor:Enabled"] = enabled.ToString();
+        var upgraded = new Store(config);
+        packet.Revision = 4;
+        upgraded.Save(packet);
+        if (!enabled)
+            Assert.False(await NotificationWorker.DispatchAsync(upgraded, default, receiver));
+
+        q.CommandText = "PRAGMA schema_version";
+        var version = q.ExecuteScalar();
+        EventStore.Initialize(db, enabled);
+        Assert.Equal(version, q.ExecuteScalar());
+        config["paprika:Processor:Enabled"] = "true";
+        var restarted = new Store(config);
+        var replay = EventStore.Page(restarted, client, packet.Id, 0, 50)!.Items;
+        Assert.Equal(history, replay.Take(history.Length));
+        Assert.Equal("corrected", Assert.Single(replay.Skip(history.Length)).Event.Kind);
+
+        packet.Revision = 5;
+        packet.Clarification = new(hold, new(5, "Checked.", "reviewer", clock.Now));
+        restarted.Save(packet);
+        packet.Revision = 6;
+        restarted.Save(packet);
+        var changes = EventStore.Page(restarted, client, packet.Id, history.Length, 50)!.Items;
+        Assert.Equal(
+            new[] { ("corrected", 4), ("resolved", 5), ("corrected", 6) },
+            changes.Select(i => (i.Event.Kind, i.Event.Revision))
+        );
+        Assert.All(changes, i => Assert.Equal("pending", i.Delivery));
+    }
+
     [Fact]
     public async Task OptInDoesNotEnrollOlderPacketsAndLiveLeasesProtectArchive()
     {

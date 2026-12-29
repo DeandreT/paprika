@@ -37,11 +37,10 @@ public sealed class Store
             "CREATE TABLE IF NOT EXISTS queue_work(kind TEXT NOT NULL,id TEXT NOT NULL,work_id TEXT NOT NULL,PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS replayed_letters(id TEXT PRIMARY KEY,queued_at TEXT NOT NULL);";
         q.ExecuteNonQuery();
         InitializeProviderWaits(c);
-        if (config.GetValue<bool>("paprika:Processor:Enabled"))
-        {
+        var processorEnabled = config.GetValue<bool>("paprika:Processor:Enabled");
+        if (processorEnabled)
             SubmissionStore.Initialize(c);
-            EventStore.Initialize(c);
-        }
+        EventStore.Initialize(c, processorEnabled);
         Workflows = new WorkflowRegistry(this, new Settings(config));
         Workflows.Initialize();
     }
