@@ -20,21 +20,69 @@ async function interceptTeamData(page: Page) {
     mode: 'local', authenticated: true,
     identity: { name: 'local', administrator: true, workflows: [], roles: ['administrator'] },
   } }));
-  await page.route(`${base}/stats`, route => route.fulfill({ json: {
-    total: 2, available: 2, claimed: 0, completed: 0, overdue: 0,
-  } }));
+  const worklist = (tasks: unknown[], pageSize = 20) => page.route(`${base}/worklist**`, route => {
+    const current = Number(new URL(route.request().url()).searchParams.get('page') ?? 1);
+    const rows = tasks.slice((current - 1) * pageSize, current * pageSize);
+    return route.fulfill({ json: {
+      identity: { name: 'local', administrator: true, workflows: [], roles: ['administrator'] },
+      items: rows.map(task => ({ task, documentTypes: [], awaitingClarification: false, overdue: false })),
+      page: current, pageSize, total: tasks.length, workflows: ['letters'], documentTypes: [], owners: [],
+      counts: { active: tasks.length, available: tasks.length, mine: 0, history: 0, clarification: 0, claimed: 0, completed: 0, overdue: 0 },
+    } });
+  });
   const candidates = ['packet-a', 'packet-b', 'packet-c', 'packet-d'].map((packetId, index) => ({
     packetId, revision: 3, eligible: index >= 2, reasons: index >= 2 ? [] : ['Already archived.'],
   }));
   await page.route(`${base}/retention`, route => route.fulfill({ json: {
     policy: { minimumAgeDays: 90, executionEnabled: true }, executionMode: 'preview', candidates,
   } }));
-  return { base, candidates, writes };
+  return { base, candidates, writes, worklist };
 }
 
+test('retention expansion waits for queue work and cancels on collapse', async ({ page }) => {
+  const { base, worklist, writes } = await interceptTeamData(page);
+  await worklist([]);
+  let previews = 0;
+  await page.route(`${base}/retention`, route => {
+    previews++;
+    return route.fallback();
+  });
+  const panel = await openTeamPanel(page);
+  const summary = panel.getByText('Retention policy and preview', { exact: true });
+  const loading = panel.getByText('Loading retention preview…', { exact: true });
+  const refresh = panel.getByRole('button', { name: 'Refresh' });
+  await expect(refresh).toBeEnabled();
+  for (const collapse of [true, false]) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`${base}/worklist**`, async route => {
+      await gate;
+      return route.fallback();
+    }, { times: 1 });
+    const pending = page.waitForRequest(`${base}/worklist**`);
+    await panel.getByRole('button', { name: collapse ? /^Mine/ : /^Available/ }).click();
+    await pending;
+    try {
+      await summary.click();
+      await expect(loading).toBeVisible();
+      if (collapse) {
+        await summary.click();
+        await expect(loading).toHaveCount(0);
+      }
+      expect(previews).toBe(0);
+    } finally {
+      release();
+    }
+    await expect(refresh).toBeEnabled();
+    if (!collapse) await expect(panel.getByText('Minimum age:', { exact: false })).toBeVisible();
+    expect(previews).toBe(collapse ? 0 : 1);
+  }
+  expect(writes).toEqual([]);
+});
+
 test('retention confirmations apply to one packet revision and one fresh preview only', async ({ page }) => {
-  const { base, candidates, writes } = await interceptTeamData(page);
-  await page.route(`${base}/tasks`, route => route.fulfill({ json: [] }));
+  const { base, candidates, writes, worklist } = await interceptTeamData(page);
+  await worklist([]);
   let failPreview = false;
   await page.route(`${base}/retention/*/purge-plan`, route => {
     if (route.request().method() !== 'GET') return route.fallback();
@@ -90,8 +138,55 @@ test('retention confirmations apply to one packet revision and one fresh preview
 test.describe('team schedules', () => {
   test.use({ timezoneId: 'America/New_York' });
 
+  test('paging and a lost claim retain only unchanged schedule edits until access is lost', async ({ page }) => {
+    const { base, worklist } = await interceptTeamData(page);
+    const tasks = ['first', 'second', 'third'].map(id => ({
+      id, packetId: `letter-${id}`, packetRevision: 2, workflowId: 'letters', state: 'available',
+      history: [], createdAt: '2030-01-01T00:00:00Z', claimedBy: null, leaseUntil: null, outcome: null,
+      priority: 20, revision: 4, dueAt: '2030-01-12T16:15:00Z',
+    }));
+    await worklist(tasks, 2);
+    await page.route(`${base}/tasks/second/claim`, route => {
+      Object.assign(tasks[1], { revision: 5, state: 'claimed', claimedBy: 'another reviewer' });
+      return route.fulfill({ status: 409, json: { error: 'Task revision changed.' } });
+    });
+    await page.route(`${base}/tasks/first/claim`, route => route.fulfill({ status: 403, json: { error: 'Access changed.' } }));
+    const panel = await openTeamPanel(page);
+    const [a, b, c] = tasks.map(task => panel.locator('article').filter({ hasText: task.packetId }));
+    const expand = async () => {
+      for (const card of [a, b]) await card.getByText('Set priority and due date').click();
+    };
+    await expand();
+    await a.getByLabel('Priority').fill('87');
+    await a.getByLabel('Due').fill('2030-01-13T12:45');
+    await b.getByLabel('Priority').fill('65');
+    await panel.getByRole('button', { name: 'Next page' }).click();
+    await expect(c).toBeVisible();
+    await panel.getByRole('button', { name: 'Previous page' }).click();
+    await expand();
+    await expect(a.getByLabel('Priority')).toHaveValue('87');
+    await expect(b.getByLabel('Priority')).toHaveValue('65');
+    const claim = { name: 'Claim', exact: true };
+    await b.getByRole('button', claim).click();
+    await expect(panel.getByRole('alert')).toContainText('Task revision changed.');
+    await expect(panel.locator('article')).toHaveCount(0);
+    await panel.getByRole('button', { name: 'Refresh' }).click();
+    await expand();
+    await expect(a.getByLabel('Priority')).toHaveValue('87');
+    await expect(a.getByLabel('Due')).toHaveValue('2030-01-13T12:45');
+    await expect(b.getByLabel('Priority')).toHaveValue('20');
+    await expect(b.getByRole('button', claim)).toHaveCount(0);
+    await a.getByRole('button', claim).click();
+    await expect(panel.getByRole('alert')).toContainText('Access changed.');
+    await expect(panel.locator('article')).toHaveCount(0);
+    await panel.getByRole('button', { name: 'Refresh' }).click();
+    await a.getByText('Set priority and due date').click();
+    await expect(a.getByLabel('Priority')).toHaveValue('20');
+    await expect(a.getByLabel('Due')).toHaveValue('2030-01-12T11:15');
+  });
+
   test('drafts follow task revisions and preserve the untouched priority or due instant', async ({ page }) => {
-    const { base } = await interceptTeamData(page);
+    const { base, worklist } = await interceptTeamData(page);
     const common = { workflowId: 'letters', state: 'available', packetRevision: 2, history: [],
       createdAt: '2030-01-01T00:00:00Z', claimedBy: null, leaseUntil: null, outcome: null };
     const tasks = [
@@ -99,7 +194,7 @@ test.describe('team schedules', () => {
       { ...common, id: 'second', packetId: 'letter-b', revision: 4, priority: 27, dueAt: '2030-07-10T18:45:00Z' },
     ];
     const requests: unknown[] = [];
-    await page.route(`${base}/tasks`, route => route.fulfill({ json: tasks }));
+    await worklist(tasks);
     await page.route(`${base}/tasks/*/schedule`, route => {
       const request = route.request();
       const id = new URL(request.url()).pathname.split('/').at(-2);
@@ -156,6 +251,14 @@ test('team operations panel claims, renews and releases a durable task and previ
   await expect(panel.getByRole('heading', { name: 'Review operations' })).toBeVisible();
   await expect(panel.getByText('local · local', { exact: false })).toBeVisible();
   const card = panel.locator('article').filter({ has: page.getByText(`Packet ${packet.id} · revision`, { exact: false }) });
+  await expect(panel.getByText(/Page \d+ · \d+ matching tasks/)).toBeVisible();
+  while (await card.count() === 0) {
+    const next = panel.getByRole('button', { name: 'Next page' });
+    await expect(next).toBeEnabled();
+    const current = await panel.getByText(/Page \d+ · \d+ matching tasks/).innerText();
+    await next.click();
+    await expect(panel.getByText(current, { exact: true })).toHaveCount(0);
+  }
   await expect(card).toHaveCount(1);
   await card.getByRole('button', { name: 'Claim', exact: true }).click();
   await expect(card.getByText('Claimed by local until', { exact: false })).toBeVisible();

@@ -16,9 +16,43 @@
     } @else {
       <p>{{ current.mode }} · {{ current.identity?.name }} @if (current.mode === 'shared') { <button type="button" [disabled]="busy() || editing || saving" (click)="signOut()">Sign out</button> }</p>
       @if (!link) {
-      @if (stats(); as counts) { <p class="metrics">Available {{ counts.available }} · Claimed {{ counts.claimed }} · Completed {{ counts.completed }} · Overdue {{ counts.overdue }}</p> }
-      <div class="controls"><label><input type="checkbox" [(ngModel)]="showAll" /> All permitted packets</label><label>Lease seconds <input type="number" min="30" max="3600" [(ngModel)]="leaseSeconds" /></label></div>
-      <p class="muted">Tasks are ordered by priority, then due date. Claim the current packet revision before saving a review in shared mode. Refresh after a conflict or lease expiry.</p>
+      <h3>Team work queue</h3>
+      <div class="controls views" role="group" aria-label="Queue views">
+        @for (view of views; track view.id) {
+          <button type="button" [disabled]="busy()" [attr.aria-pressed]="filters.view === view.id" (click)="filters.view = view.id; filter()">
+            {{ view.label }} @if (queue(); as result) { ({{ result.counts[view.id] }}) }
+          </button>
+        }
+      </div>
+      @if (queue(); as result) {
+        <p class="metrics">Claimed {{ result.counts['claimed'] }} · Completed {{ result.counts['completed'] }}</p>
+        <div class="filters">
+          <label>Workflow<select [disabled]="busy()" [(ngModel)]="filters.workflow" (ngModelChange)="filter()">
+            <option value="">All workflows</option>
+            @for (value of result.workflows; track value) { <option [value]="value">{{ value }}</option> }
+          </select></label>
+          <label>Document type<select [disabled]="busy()" [(ngModel)]="filters.documentType" (ngModelChange)="filter()">
+            <option value="">All current types</option>
+            @for (value of result.documentTypes; track value) { <option [value]="value">{{ value }}</option> }
+          </select></label>
+          <label>Owner<select [disabled]="busy()" [(ngModel)]="filters.owner" (ngModelChange)="filter()">
+            <option value="">All owners and unclaimed</option>
+            @for (value of result.owners; track value) { <option [value]="value">{{ value }}</option> }
+          </select></label>
+          <label>Sort by<select [disabled]="busy()" [(ngModel)]="filters.sort" (ngModelChange)="filter()">
+            <option value="priority">Highest priority first</option><option value="deadline">Earliest deadline first</option>
+          </select></label>
+          <label>Tasks per page<select [disabled]="busy()" [(ngModel)]="filters.pageSize" (ngModelChange)="filter()">
+            @for (size of [5, 20, 50, 100]; track size) { <option [ngValue]="size">{{ size }}</option> }
+          </select></label>
+        </div>
+      }
+      <div class="controls">
+        <label><input type="checkbox" [disabled]="busy() || !packetId" [(ngModel)]="showAll" (ngModelChange)="filter()" /> All permitted packets</label>
+        <button type="button" [disabled]="busy()" (click)="resetFilters()">Reset filters</button>
+        @if (canReview()) { <label>Lease seconds <input type="number" min="30" max="3600" [(ngModel)]="leaseSeconds" /></label> }
+      </div>
+      <p class="muted">Claim the current revision before saving in shared mode. Refresh after a conflict or lease expiry. Held packets need clarification before approval.</p>
       @if (canReview() && packetId && revision > 0) { <button type="button" [disabled]="busy()" (click)="openReview()">Open review task for selected packet</button> }
       } @else if (tasks().length) {
         @if (!canReview()) { <p>View only. Reviewer access is required to edit.</p> }
@@ -27,10 +61,23 @@
         }
         @else { <p role="status">Saving closes this task. Drafts and corrections need a new review before approval.</p> }
       }
-      @for (task of visibleTasks(); track task.id) {
+      @if (!link) {
+        @if (busy()) { <p role="status">Updating queue…</p> }
+        @if (queue(); as result) {
+          <div class="controls pager">
+            <button type="button" [disabled]="busy() || result.page === 1" (click)="filter(result.page - 1)">Previous page</button>
+            <span role="status">Page {{ result.page }} · {{ result.total }} matching tasks</span>
+            <button type="button" [disabled]="busy() || result.page * result.pageSize >= result.total" (click)="filter(result.page + 1)">Next page</button>
+          </div>
+        }
+      }
+      @for (task of tasks(); track task.id) {
         <article [class.selected]="task.packetId === packetId">
           <strong>{{ task.workflowId }} · {{ task.state }} · priority {{ task.priority }}</strong>
           <p>Packet {{ task.packetId }} · revision {{ task.packetRevision }} · due {{ task.dueAt | date:'medium' }}</p>
+          @if (task.documentTypes?.length) { <p>Current types: {{ task.documentTypes?.join(', ') }}</p> }
+          @if (task.awaitingClarification) { <strong>Awaiting clarification</strong> }
+          @if (task.overdue) { <strong>Overdue</strong> }
           @if (task.claimedBy) { <p>Claimed by {{ task.claimedBy }} until {{ task.leaseUntil | date:'medium' }}</p> }
           @if (task.outcome) { <p>Outcome: {{ task.outcome }}</p> }
           <div class="controls">
@@ -39,7 +86,7 @@
                 [attr.aria-label]="'View review for packet ' + task.packetId + ', revision ' + task.packetRevision">View review</a>
             }
             @if (canReview() && task.state === 'available') { <button type="button" [disabled]="busy() || saving" (click)="change(task, 'claim')">Claim</button> }
-            @if (owned(task)) {
+            @if (canReview() && owned(task)) {
               <button type="button" [disabled]="busy() || saving || expired()" (click)="change(task, 'renew')">Renew lease</button>
               <button type="button" [disabled]="busy() || saving || editing || expired()" (click)="change(task, 'release')">Release</button>
             }
@@ -47,17 +94,18 @@
           @if (!link && administrator() && (task.state === 'available' || task.state === 'claimed')) {
             @if (drafts.get(task.id); as draft) {
               <details><summary>Set priority and due date</summary>
-                <label>Priority <input type="number" min="0" max="100" [(ngModel)]="draft.priority" /></label>
-                <label>Due <input type="datetime-local" [(ngModel)]="draft.due" /></label>
+                <label>Priority <input type="number" min="0" max="100" [disabled]="busy()" [(ngModel)]="draft.priority" /></label>
+                <label>Due <input type="datetime-local" [disabled]="busy()" [(ngModel)]="draft.due" /></label>
                 <button type="button" [disabled]="busy()" (click)="schedule(task)">Save schedule</button>
               </details>
             }
           }
           <details><summary>Task history</summary>@for (event of task.history; track event.revision) { <p>{{ event.at | date:'medium' }} · {{ event.actor }} · {{ event.action }} @if (event.outcome) { · {{ event.outcome }} }</p> }</details>
         </article>
-      } @empty { @if (!link) { <p>No review tasks in this view.</p> } }
-      @if (retention(); as policy) {
-        <details><summary>Retention policy and preview</summary>
+      } @empty { @if (!link && queue() && !busy()) { <p>No review tasks in this view.</p> } }
+      @if (!link && administrator()) {
+        <details #retentionDetails [open]="retentionOpen" (toggle)="toggleRetention(retentionDetails.open)"><summary>Retention policy and preview</summary>
+          @if (retention(); as policy) {
           <p>Minimum age: {{ policy.policy.minimumAgeDays }} days. Execution {{ policy.policy.executionEnabled ? 'enabled' : 'disabled' }}. {{ policy.executionMode }}.</p>
           <p class="muted">Archiving retains originals and history. Permanent deletion requires a separate server setting and a clear dependency check; review history, delivery snapshots and unregistered module dependencies block deletion.</p>
           @for (candidate of policy.candidates; track candidate.packetId) {
@@ -76,6 +124,8 @@
               }
             </article>
           }
+          } @else if (retentionOpen && busy()) { <p role="status">Loading retention preview…</p> }
+          @else if (!busy()) { <p>Refresh to load the retention preview.</p> }
         </details>
       }
     }

@@ -73,7 +73,20 @@ operations.RecordReview(connection, transaction, packetId, originalRevision, act
 
 `ValidateReview` requires ownership of an unexpired current-revision claim in shared mode, including approved-packet corrections. `ValidateMutation` requires the same for review-state packets, while permitting authorized recovery of failed/processing/queued/approved packets unless another actor owns an active current-revision claim. Core review uses the strict helper; recovery/QA/extraction/case mutations use the mutation helper. Both preserve local behavior. Return a conflict on a non-null error. `RecordReview` completes the original task and records the actual saved/approved outcome atomically with the packet review. Store's core review path calls these hooks.
 
+## Team work queue
+
+Open **Team access and tasks** in the platform panel. Choose **Available** to find unclaimed work, claim a task, then use **Mine** to find it again. Claiming removes it from Available. **View review** opens `/?review={packetId}&revision={packetRevision}`. A stale link reports the changed revision rather than silently opening another task. **Refresh** rechecks permissions, claims and deadlines. A lease is temporary; refresh after expiration before claiming again. A viewer can inspect permitted work but cannot claim it.
+
+- **Active** includes available and claimed tasks. **Overdue** includes either when its due instant has passed. **Awaiting clarification** means the current packet has an unresolved hold. These views overlap; claiming does not resolve a hold. Save a resolution before attempting approval.
+- **History** lists completed and superseded tasks. To correct an approved packet, select it and use **Open review task for selected packet**. Opening a task does not itself change approval. A saved correction needs another review. Archived or removed packets disappear from this queue, including History; their retained task evidence remains in the existing tasks API.
+- Narrow by workflow, current document type or current claim owner. Type matches any document on the current packet, even for historical tasks. Owner does not mean the last editor; closed tasks have no owner. Uncheck **All permitted packets** to focus on the selected packet. **Reset filters** returns to all active work. A filter may have no matches after release or expiration. View counts reflect all matching pages, not just the cards shown.
+- Administrators load retention candidates only by expanding **Retention policy and preview**. Refresh an open preview to recheck eligibility. Changing the queue or preview clears confirmations. Unsaved schedule edits survive paging, filtering and a queue refresh for the same account and unchanged task revision. Save them before closing the panel, reloading the browser or signing out.
+
 ## Queue and typed API
+
+Example: `GET /api/operations-platform/worklist?view=available&sort=deadline&page=1&pageSize=20`. Optional `view` values: `active` (default), `mine`, `available`, `overdue`, `clarification`, `history`. Optional exact filters: `workflow`, `documentType`, `owner`, `packetId`. Omit unused filters. Options come from readable tasks within the packet scope, not the account directory. `sort=priority` (default) orders highest priority then earliest deadline; `sort=deadline` reverses the key precedence. Both break ties by creation instant then task ID. Pages start at 1; `pageSize` defaults to 20 (1–100). A page beyond the end returns the last page, or page 1 when empty. Each request is a fresh snapshot; changes can move tasks between pages. Invalid views, sorts and nonpositive or oversized page sizes return 400.
+
+On first use the existing database gains compact packet and task indexes. Packet writes update metadata transactionally and purge removes it. Existing task rows are indexed on synchronization. No external services or separate migration command are needed.
 
 SQLite in the existing jobs database persists tasks, claims, optimistic revisions, outcome/history and tombstones. Immediate write transactions serialize competing claims across processes. Lease expiration clears ownership and increments the task revision, so an expired owner cannot renew or release using stale state. One task exists per packet review revision. Reading the queue synchronizes new review work, expires leases and supersedes obsolete revisions; it does not start external work. Ordering is open before closed, priority descending, due date ascending, then creation/ID. Metrics are workflow-filtered. A completed queue outcome alone is not document approval; actual packet approval remains the core review API.
 
@@ -93,6 +106,13 @@ interface ReviewTask {
   createdAt: string; dueAt: string; claimedBy: string | null; leaseUntil: string | null;
   outcome: string | null; history: TaskEvent[]; leaseSeconds: number;
 }
+interface WorklistPage {
+  identity: Identity; page: number; pageSize: number; total: number;
+  counts: { active: number; mine: number; available: number; overdue: number;
+    clarification: number; history: number; claimed: number; completed: number };
+  workflows: string[]; documentTypes: string[]; owners: string[];
+  items: { task: ReviewTask; documentTypes: string[]; awaitingClarification: boolean; overdue: boolean }[];
+}
 interface TaskChange { revision: number; leaseSeconds?: number; outcome?: string }
 interface Candidate { packetId: string; revision: number; eligible: boolean; reasons: string[] }
 interface Tombstone { packetId: string; packetRevision: number; workflowId: string; at: string; actor: string; action: string }
@@ -103,6 +123,7 @@ interface Tombstone { packetId: string; packetRevision: number; workflowId: stri
 | GET `/session` | none; anonymous allowed | `Session` |
 | POST `/session` | bearer authentication, empty body | `Session` plus protected cookie |
 | DELETE `/session` | authenticated | 204, cookie cleared |
+| GET `/worklist` | optional queue filters, sort and paging above | `WorklistPage` |
 | GET `/tasks?packetId=...` | optional packet filter | `ReviewTask[]`, permission-filtered |
 | POST `/tasks/open` | `{packetId,revision}` | `ReviewTask`; explicitly opens/reopens review/correction work |
 | POST `/tasks/{id}/claim` | `TaskChange` | `ReviewTask`; available task only |

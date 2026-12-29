@@ -89,7 +89,7 @@ public sealed class OperationsConflict(string message, int statusCode = 409) : E
 }
 
 /// <summary>SQLite transactions serialize claims, lease transitions and stale revision checks across processes.</summary>
-public sealed class OperationsPlatformStore
+public sealed partial class OperationsPlatformStore
 {
     private readonly Store store;
     private readonly IConfiguration config;
@@ -109,6 +109,7 @@ public sealed class OperationsPlatformStore
         q.CommandText =
             "CREATE TABLE IF NOT EXISTS operations_tasks(id TEXT PRIMARY KEY,packet_id TEXT NOT NULL,packet_revision INTEGER NOT NULL,json TEXT NOT NULL,UNIQUE(packet_id,packet_revision)); CREATE TABLE IF NOT EXISTS operations_tombstones(packet_id TEXT PRIMARY KEY,json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS operations_retention_audit(sequence INTEGER PRIMARY KEY AUTOINCREMENT,json TEXT NOT NULL);";
         q.ExecuteNonQuery();
+        InitializeWorklist(c);
     }
 
     private int ReviewSlaHours(OperationsPolicy? policy) =>
@@ -240,9 +241,20 @@ public sealed class OperationsPlatformStore
         return q;
     }
 
-    private static List<OperationsTask> ReadTasks(SqliteConnection c, SqliteTransaction? tx)
+    private static List<OperationsTask> ReadTasks(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        string? packetId
+    )
     {
-        using var q = Command(c, tx, "SELECT json FROM operations_tasks");
+        using var q = packetId is null
+            ? Command(c, tx, "SELECT json FROM operations_tasks")
+            : Command(
+                c,
+                tx,
+                "SELECT json FROM operations_tasks WHERE packet_id=$packet",
+                ("$packet", packetId)
+            );
         using var r = q.ExecuteReader();
         var tasks = new List<OperationsTask>();
         while (r.Read())
@@ -260,6 +272,7 @@ public sealed class OperationsPlatformStore
             ("$id", task.Id)
         );
         q.ExecuteNonQuery();
+        IndexTask(c, tx, task);
     }
 
     private static OperationsTask Event(
@@ -293,91 +306,17 @@ public sealed class OperationsPlatformStore
             )
             : task;
 
-    public List<OperationsTask> Tasks(OperationsIdentity identity, DateTimeOffset? at = null)
+    public List<OperationsTask> Tasks(
+        OperationsIdentity identity,
+        DateTimeOffset? at = null,
+        string? packetId = null
+    )
     {
         var now = at ?? DateTimeOffset.UtcNow;
         using var c = store.Open();
         using var tx = c.BeginTransaction(deferred: false);
-        // Synchronization is persistent and idempotent, including one task for each new review revision.
-        using (
-            var q = Command(
-                c,
-                tx,
-                "SELECT json FROM packets WHERE json_extract(json,'$.status')='review' AND id NOT IN (SELECT packet_id FROM operations_tombstones)"
-            )
-        )
-        {
-            using var reader = q.ExecuteReader();
-            var packets = new List<Packet>();
-            while (reader.Read())
-                packets.Add(Decode<Packet>(reader.GetString(0)));
-            reader.Close();
-            foreach (var p in packets)
-            {
-                var policy = p.EffectiveWorkflow.Capabilities?.Operations;
-                var task = new OperationsTask(
-                    Guid.NewGuid().ToString("N"),
-                    p.Id,
-                    p.EffectiveWorkflow.Id,
-                    p.Revision,
-                    1,
-                    "available",
-                    policy?.DefaultPriority ?? 0,
-                    now,
-                    p.CreatedAt.AddHours(ReviewSlaHours(policy)),
-                    null,
-                    null,
-                    null,
-                    [new(now, "system", "created", 1)],
-                    policy?.LeaseSeconds ?? 900
-                );
-                using var insert = Command(
-                    c,
-                    tx,
-                    "INSERT OR IGNORE INTO operations_tasks VALUES($id,$packet,$revision,$json)",
-                    ("$id", task.Id),
-                    ("$packet", p.Id),
-                    ("$revision", p.Revision),
-                    ("$json", JsonSerializer.Serialize(task, Contract.Json))
-                );
-                insert.ExecuteNonQuery();
-            }
-        }
-        var tasks = ReadTasks(c, tx);
-        for (var i = 0; i < tasks.Count; i++)
-        {
-            var task = Expire(tasks[i], now);
-            using var q = Command(
-                c,
-                tx,
-                "SELECT json FROM packets WHERE id=$id",
-                ("$id", task.PacketId)
-            );
-            var packet = q.ExecuteScalar() is string json ? Decode<Packet>(json) : null;
-            if (
-                task.State is "available" or "claimed"
-                && (
-                    packet is null
-                    || packet.Status is not ("review" or "approved")
-                    || packet.Revision != task.PacketRevision
-                )
-            )
-                task = Event(
-                    task with
-                    {
-                        State = "superseded",
-                        ClaimedBy = null,
-                        LeaseUntil = null,
-                        Outcome = "packet changed",
-                    },
-                    now,
-                    "system",
-                    "superseded"
-                );
-            if (task != tasks[i])
-                Save(c, tx, task);
-            tasks[i] = task;
-        }
+        Synchronize(c, tx, now, packetId);
+        var tasks = ReadTasks(c, tx, packetId);
         tx.Commit();
         return tasks
             .Where(t => identity.CanRead(t.WorkflowId))
@@ -439,6 +378,7 @@ public sealed class OperationsPlatformStore
             : null;
         if (
             packet is null
+            || packet.EffectiveWorkflow.Id != task.WorkflowId
             || packet.Status is not ("review" or "approved")
             || packet.Revision != task.PacketRevision
         )
@@ -541,37 +481,11 @@ public sealed class OperationsPlatformStore
         var now = DateTimeOffset.UtcNow;
         OperationsTask task;
         if (existing is null)
-        {
-            var policy = packet.EffectiveWorkflow.Capabilities?.Operations;
-            task = new OperationsTask(
-                Guid.NewGuid().ToString("N"),
-                packet.Id,
-                packet.EffectiveWorkflow.Id,
-                packet.Revision,
-                1,
-                "available",
-                policy?.DefaultPriority ?? 0,
-                now,
-                now.AddHours(ReviewSlaHours(policy)),
-                null,
-                null,
-                null,
-                [new(now, identity.Name, "review requested", 1)],
-                policy?.LeaseSeconds ?? 900
-            );
-            using var insert = Command(
-                c,
-                tx,
-                "INSERT INTO operations_tasks VALUES($id,$packet,$revision,$json)",
-                ("$id", task.Id),
-                ("$packet", packet.Id),
-                ("$revision", revision),
-                ("$json", JsonSerializer.Serialize(task, Contract.Json))
-            );
-            insert.ExecuteNonQuery();
-        }
+            task = CreateTask(c, tx, packet, now, identity.Name);
         else
         {
+            if (existing.WorkflowId != packet.EffectiveWorkflow.Id)
+                throw new OperationsConflict("Task not found.", 404);
             task = Expire(existing, now);
             if (task.State is "completed" or "superseded")
                 task = Event(
@@ -848,6 +762,8 @@ public sealed class OperationsPlatformStore
                 "workflow_catalog",
                 "workflow_settings",
                 "operations_tasks",
+                "operations_work_packets",
+                "operations_work_tasks",
                 "operations_tombstones",
                 "operations_retention_audit",
                 "continuation_work",

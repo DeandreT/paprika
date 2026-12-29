@@ -55,9 +55,21 @@ public static class OperationsEndpoints
             return Results.NoContent();
         });
         group.MapGet("/tasks", (HttpContext c, OperationsPlatformStore s, string? packetId) =>
-            s.Tasks(OperationsAccess.Identity(c))
-                .Where(t => packetId is null || t.PacketId == packetId)
-                .ToArray()
+            s.Tasks(OperationsAccess.Identity(c), packetId: packetId).ToArray()
+        );
+        group
+            .MapGet(
+                "/worklist",
+                (
+                    HttpContext c,
+                    OperationsPlatformStore s,
+                    [AsParameters] OperationsWorklistQuery query
+                ) => Run(() => s.Worklist(OperationsAccess.Identity(c), query))
+            )
+            .Produces<OperationsWorklistPage>()
+            .Produces<ApiError>(400);
+        group.MapGet("/stats", (HttpContext c, OperationsPlatformStore s) =>
+            s.Stats(OperationsAccess.Identity(c))
         );
         group.MapPost(
             "/tasks/open",
@@ -66,19 +78,6 @@ public static class OperationsEndpoints
                     s.OpenReview(request.PacketId, request.Revision, OperationsAccess.Identity(c))
                 )
         );
-        group.MapGet("/stats", (HttpContext c, OperationsPlatformStore s) =>
-        {
-            var tasks = s.Tasks(OperationsAccess.Identity(c));
-            return new OperationsTaskStats(
-                tasks.Count,
-                tasks.Count(t => t.State == "available"),
-                tasks.Count(t => t.State == "claimed"),
-                tasks.Count(t => t.State == "completed"),
-                tasks.Count(t =>
-                    t.State is "available" or "claimed" && t.DueAt < DateTimeOffset.UtcNow
-                )
-            );
-        });
         foreach (var action in new[] { "claim", "renew", "release", "complete" })
         {
             var operation = action;

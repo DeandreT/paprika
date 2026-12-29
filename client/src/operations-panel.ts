@@ -1,8 +1,8 @@
-import { Component, DestroyRef, EventEmitter, Input, OnChanges, OnInit, Output, inject, signal } from "@angular/core";
+import { Component, DestroyRef, ElementRef, EventEmitter, Input, OnChanges, OnInit, Output, inject, signal, viewChild } from "@angular/core";
 import { DatePipe } from "@angular/common";
 import { FormsModule } from "@angular/forms";
 import { HttpClient, HttpErrorResponse } from "@angular/common/http";
-import { firstValueFrom } from "rxjs";
+import { firstValueFrom, Subject, takeUntil } from "rxjs";
 import type { Packet } from "./models";
 import { ReviewLink, reviewUrl } from "./reviewer-link";
 
@@ -10,12 +10,25 @@ interface Identity { name: string; roles: string[]; workflows: string[]; adminis
 export interface Session { mode: string; authenticated: boolean; identity: Identity | null; }
 interface TaskEvent { at: string; actor: string; action: string; revision: number; outcome: string | null; }
 export interface ReviewTask { id: string; packetId: string; workflowId: string; packetRevision: number; revision: number; state: string; priority: number; createdAt: string; dueAt: string; claimedBy: string | null; leaseUntil: string | null; outcome: string | null; history: TaskEvent[]; }
-interface Stats { total: number; available: number; claimed: number; completed: number; overdue: number; }
+interface QueueTask extends ReviewTask { documentTypes?: string[]; awaitingClarification?: boolean; overdue?: boolean; }
+interface Worklist {
+  identity: Identity;
+  items: { task: ReviewTask; documentTypes: string[]; awaitingClarification: boolean; overdue: boolean }[];
+  counts: Record<string, number>;
+  page: number; pageSize: number; total: number;
+  workflows: string[]; owners: string[]; documentTypes: string[];
+}
+function initialFilters() {
+  return { view: "active", sort: "priority", workflow: "", documentType: "", owner: "", pageSize: 20 };
+}
 interface Candidate { packetId: string; revision: number; eligible: boolean; reasons: string[]; }
 interface Retention { policy: { minimumAgeDays: number; executionEnabled: boolean }; executionMode: string; candidates: Candidate[]; }
 interface PurgePlan { packetId: string; eligible: boolean; blockers: string[]; }
 interface PurgePreview extends PurgePlan { revision: number; confirmed: boolean; }
-interface ScheduleDraft { revision: number; priority: number | null; due: string; }
+interface ScheduleDraft {
+  revision: number; priority: number | null; due: string;
+  originalPriority: number; originalDue: string;
+}
 
 function localMinute(date: Date): string {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -41,7 +54,10 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
   private destroy = inject(DestroyRef);
 
   constructor() {
-    this.destroy.onDestroy(() => clearTimeout(this.leaseTimer));
+    this.destroy.onDestroy(() => {
+      clearTimeout(this.leaseTimer);
+      this.cancelRetention.next();
+    });
   }
 
   canEditLinked(): boolean {
@@ -99,8 +115,20 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
   private http = inject(HttpClient);
   private base = "/api/operations-platform";
   session = signal<Session | null>(null);
-  tasks = signal<ReviewTask[]>([]);
-  stats = signal<Stats | null>(null);
+  tasks = signal<QueueTask[]>([]);
+  queue = signal<Worklist | null>(null);
+  readonly views = [
+    { id: "active", label: "Active" }, { id: "mine", label: "Mine" },
+    { id: "available", label: "Available" }, { id: "overdue", label: "Overdue" },
+    { id: "clarification", label: "Awaiting clarification" }, { id: "history", label: "History" },
+  ];
+  filters = initialFilters();
+  page = 1;
+  retentionOpen = false;
+  private retentionPending = false;
+  private readonly retentionDetails = viewChild<ElementRef<HTMLDetailsElement>>("retentionDetails");
+  private readonly cancelRetention = new Subject<void>();
+  private selectionChanged = false;
   retention = signal<Retention | null>(null);
   plan = signal<PurgePreview | null>(null);
   error = signal("");
@@ -112,7 +140,54 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
   private archiveTarget: Pick<Candidate, "packetId" | "revision"> | null = null;
   private previewGeneration = 0;
 
-  ngOnChanges(): void { this.clearConfirmations(); }
+  ngOnChanges(): void {
+    this.clearConfirmations();
+    if (!this.link && !this.showAll) {
+      this.tasks.set([]); this.queue.set(null);
+      if (!this.packetId) this.showAll = true;
+      if (this.busy()) this.selectionChanged = true;
+      else this.filter();
+    }
+  }
+
+  filter(page = 1): void {
+    this.page = page;
+    void this.run(() => this.load());
+  }
+  resetFilters(): void {
+    this.filters = initialFilters(); this.showAll = true;
+    this.filter();
+  }
+  private clearTeam(): void {
+    this.tasks.set([]); this.queue.set(null); this.drafts.clear();
+    this.filters = initialFilters(); this.page = 1; this.showAll = true;
+    this.retentionOpen = this.retentionPending = false;
+    this.cancelRetention.next(); this.retention.set(null);
+    this.clearConfirmations();
+  }
+  toggleRetention(open: boolean): void {
+    if (open === this.retentionOpen) return;
+    this.retentionOpen = this.retentionPending = open;
+    this.clearConfirmations(); this.retention.set(null);
+    if (!open) this.cancelRetention.next();
+    else if (!this.busy()) void this.run(() => this.loadRetention());
+  }
+  private canPreviewRetention(): boolean {
+    // The native disclosure can close before its asynchronous toggle event fires.
+    return !this.destroy.destroyed && !this.link && this.retentionOpen && !!this.retentionDetails()?.nativeElement.open
+      && !!this.session()?.authenticated && this.administrator();
+  }
+  private async loadRetention(): Promise<void> {
+    // An explicit refresh also satisfies an expansion queued during its worklist read.
+    this.retentionPending = false;
+    if (!this.canPreviewRetention()) return;
+    this.retention.set(null);
+    const result = await firstValueFrom(
+      this.http.get<Retention>(`${this.base}/retention`).pipe(takeUntil(this.cancelRetention)),
+      { defaultValue: null },
+    );
+    if (result && this.canPreviewRetention()) this.retention.set(result);
+  }
 
   private clearConfirmations(): void {
     this.previewGeneration++;
@@ -122,7 +197,6 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
 
   administrator(): boolean { return this.session()?.identity?.administrator ?? false; }
   canReview(): boolean { return this.administrator() || (this.session()?.identity?.roles.includes("reviewer") ?? false); }
-  visibleTasks(): ReviewTask[] { return this.tasks().filter(t => this.showAll || t.packetId === this.packetId); }
   owned(task: ReviewTask): boolean { return task.state === "claimed" && task.claimedBy === this.session()?.identity?.name; }
   async ngOnInit(): Promise<void> { await this.refresh(); }
   reload(): void {
@@ -132,41 +206,64 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
   async refresh(): Promise<void> {
     await this.run(async () => {
       const session = await firstValueFrom(this.http.get<Session>(`${this.base}/session`));
-      if (!session.authenticated || !session.identity?.administrator || session.identity.name !== this.session()?.identity?.name) {
-        this.drafts.clear();
-        this.retention.set(null);
-      }
+      if (this.destroy.destroyed) return;
+      if (!session.authenticated || JSON.stringify(session.identity) !== JSON.stringify(this.session()?.identity)) this.clearTeam();
       this.session.set(session);
-      if (!session.authenticated) { this.tasks.set([]); this.stats.set(null); this.retention.set(null); return; }
+      if (!session.authenticated) return;
       await this.load();
+      await this.loadRetention();
     });
   }
   private async load(): Promise<void> {
     if (this.link) return this.loadLinked(this.link);
-    const [tasks, stats] = await Promise.all([
-      firstValueFrom(this.http.get<ReviewTask[]>(`${this.base}/tasks`)),
-      firstValueFrom(this.http.get<Stats>(`${this.base}/stats`)),
-    ]);
+    const { view, sort, workflow, documentType, owner, pageSize } = this.filters;
+    const params: Record<string, string | number> = { view, sort, pageSize, page: this.page };
+    if (!this.showAll) params['packetId'] = this.packetId;
+    if (workflow) params['workflow'] = workflow;
+    if (documentType) params['documentType'] = documentType;
+    if (owner) params['owner'] = owner;
+    const result = await firstValueFrom(this.http.get<Worklist>(`${this.base}/worklist`, { params }));
+    if (this.destroy.destroyed) return;
+    if (JSON.stringify(result.identity) !== JSON.stringify(this.session()?.identity)) {
+      this.clearTeam(); this.session.set(null);
+      throw new Error("Access changed. Refresh to load your current queue.");
+    }
+    if (this.selectionChanged) return;
+    const tasks = result.items.map(({ task, ...details }) => ({ ...task, ...details }));
+    // Keep the selected filter visible when its last matching claim is released.
+    for (const [value, options] of [[owner, result.owners], [workflow, result.workflows], [documentType, result.documentTypes]] as const) {
+      if (value && !options.includes(value)) options.push(value);
+    }
     const drafts = new Map<string, ScheduleDraft>();
     if (this.administrator()) {
+      // Off-page drafts keep only actual edits. A returning row must still be open
+      // and match the revision the administrator edited.
+      for (const [id, draft] of this.drafts) {
+        if (draft.priority !== draft.originalPriority || draft.due !== draft.originalDue) drafts.set(id, draft);
+      }
       for (const task of tasks) {
-        if (task.state !== "available" && task.state !== "claimed") continue;
-        const current = this.drafts.get(task.id);
-        drafts.set(task.id, current?.revision === task.revision ? current : {
-          revision: task.revision, priority: task.priority, due: localMinute(new Date(task.dueAt)),
+        if (task.state !== "available" && task.state !== "claimed") {
+          drafts.delete(task.id);
+          continue;
+        }
+        if (drafts.get(task.id)?.revision === task.revision) continue;
+        const due = localMinute(new Date(task.dueAt));
+        drafts.set(task.id, {
+          revision: task.revision, priority: task.priority, due,
+          originalPriority: task.priority, originalDue: due,
         });
       }
     }
     this.drafts = drafts;
-    this.tasks.set(tasks); this.stats.set(stats);
-    if (this.administrator()) this.retention.set(await firstValueFrom(this.http.get<Retention>(`${this.base}/retention`)));
+    this.page = result.page;
+    this.tasks.set(tasks); this.queue.set(result);
   }
   async signIn(): Promise<void> {
     const token = this.token;
     this.token = "";
     await this.run(async () => {
       this.session.set(await firstValueFrom(this.http.post<Session>(`${this.base}/session`, {}, { headers: { "X-paprika": "1", Authorization: `Bearer ${token}` } })));
-      await this.load(); this.refreshed.emit();
+      await this.load(); await this.loadRetention(); this.refreshed.emit();
     });
   }
   async signOut(): Promise<void> {
@@ -177,8 +274,7 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
         this.nextReview.set(""); this.result.set(""); this.expired.set(false);
         clearTimeout(this.leaseTimer);
       }
-      this.drafts.clear();
-      this.session.set(null); this.tasks.set([]); this.stats.set(null); this.retention.set(null); this.refreshed.emit();
+      this.clearTeam(); this.session.set(null); this.refreshed.emit();
     });
     await this.refresh();
   }
@@ -192,13 +288,14 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
         this.showTask(updated);
         return;
       }
-      await this.load(); this.refreshed.emit();
+      await this.load();
     });
   }
   async openReview(): Promise<void> {
     await this.run(async () => {
       await firstValueFrom(this.http.post(`${this.base}/tasks/open`, { packetId: this.packetId, revision: this.revision }, { headers: { "X-paprika": "1" } }));
-      await this.load(); this.refreshed.emit();
+      this.filters = initialFilters(); this.page = 1; this.showAll = false;
+      await this.load();
     });
   }
   async schedule(task: ReviewTask): Promise<void> {
@@ -229,7 +326,7 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
     if (!this.canArchive(candidate)) return;
     await this.run(async () => {
       await firstValueFrom(this.http.post(`${this.base}/retention/execute`, { packetId: candidate.packetId, revision: candidate.revision, confirmArchive: true }, { headers: { "X-paprika": "1" } }));
-      await this.load(); this.refreshed.emit();
+      await this.load(); await this.loadRetention(); this.refreshed.emit();
     });
   }
   async previewPurge({ packetId, revision }: Candidate): Promise<void> {
@@ -253,15 +350,27 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
     if (!this.canPurge(candidate)) return;
     await this.run(async () => {
       await firstValueFrom(this.http.post(`${this.base}/retention/purge`, { packetId: candidate.packetId, revision: candidate.revision, confirmPermanentDeletion: true }, { headers: { "X-paprika": "1" } }));
-      await this.load(); this.refreshed.emit();
+      await this.load(); await this.loadRetention(); this.refreshed.emit();
     });
   }
-  private async run(action: () => Promise<unknown>): Promise<void> {
+  private async run(action: () => Promise<unknown>, preserveError = false): Promise<void> {
     if (this.busy()) return;
     this.clearConfirmations();
-    this.busy.set(true); this.error.set("");
+    this.busy.set(true);
+    if (!preserveError) this.error.set("");
     try { await action(); }
     catch (error) {
+      if (!this.link && error instanceof HttpErrorResponse) {
+        if (this.session()?.authenticated === false && error.status === 401) {
+          this.clearTeam();
+        } else if ([401, 403, 404].includes(error.status) || error.url?.endsWith('/session')) {
+          this.clearTeam();
+          this.session.set(null);
+        } else if (error.url?.includes('/worklist') || error.url?.includes('/tasks/')) {
+          // Hide stale actions now; reconcile drafts against fresh revisions on reload.
+          this.queue.set(null); this.tasks.set([]);
+        }
+      }
       if (this.link && this.tasks().length) {
         this.tasks.set([]);
         clearTimeout(this.leaseTimer);
@@ -276,6 +385,14 @@ export class OperationsPanelComponent implements OnInit, OnChanges {
         this.error.set(`${message} ${this.editing ? 'Copy any unsaved edits first. ' : ''}Refresh to retry.`);
       } else this.error.set(error instanceof HttpErrorResponse ? error.error?.error ?? `Operation failed (${error.status}). Refresh before retrying.` : error instanceof Error ? error.message : "Operation failed.");
     }
-    finally { this.busy.set(false); }
+    finally {
+      this.busy.set(false);
+      if (this.selectionChanged) {
+        this.selectionChanged = false;
+        if (this.session()?.authenticated && !this.destroy.destroyed) this.filter();
+      } else if (this.retentionPending && this.canPreviewRetention()) {
+        await this.run(() => this.loadRetention(), true);
+      }
+    }
   }
 }
