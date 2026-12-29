@@ -20,8 +20,10 @@ import { WorkflowStore, classifierInfo, pageReaderInfo, pageReaderNames, refKey,
 import { WorkflowManagerComponent } from "./workflow-manager";
 import { QualityPanelComponent } from "./quality-panel";
 import { ReferencePanelComponent, type ReferenceResult } from "./reference-panel";
+import { ClarificationPanelComponent, type ClarificationChange } from "./reference-panel.clarification";
 import { ClaimUnavailable, GuidedReferences } from "./guided-references";
 import { OperationsPanelComponent } from "./operations-panel";
+import { readReviewLink } from "./reviewer-link";
 import { ExtractionPanelComponent } from "./extraction-panel";
 import { PacketFieldsComponent } from "./packet-fields";
 import { CasePanelComponent } from "./case-flows/case-panel";
@@ -46,6 +48,7 @@ import { ClassificationWizardComponent } from "./classification-wizard";
     WorkflowManagerComponent,
     QualityPanelComponent,
     ReferencePanelComponent,
+    ClarificationPanelComponent,
     OperationsPanelComponent,
     ExtractionPanelComponent,
     PacketFieldsComponent,
@@ -147,7 +150,9 @@ export class AppComponent {
   referenceHint = computed(() => this.shipmentRequired() ? "Required – shipment number" : "Optional reference");
   references = inject(GuidedReferences);
   referencePolicy = computed(() => this.packet()?.workflow?.capabilities?.reference);
-  guidedReferenceReview = computed(() => !this.classificationAdvanced() && (this.shipmentRequired() || !!this.referencePolicy()));
+  guidedReferenceReview = computed(() => !this.classificationAdvanced() && (
+    this.shipmentRequired() || !!this.referencePolicy() || !!this.packet()?.workflow?.capabilities?.clarifications
+  ));
   referenceAction = signal("");
   referenceRequiredForRelease = computed(() => this.referencePolicy()?.["requireVerified"] === true);
   selectedReference = computed(() => {
@@ -190,7 +195,7 @@ export class AppComponent {
   packetBusy = signal(false);
   fieldEditing = signal(false);
   busy = computed(() => this.packetBusy() || this.fieldEditing());
-  fieldReviewBlocked = computed(() => this.packetBusy() || this.dirty() || this.stale() || !!(this.guidedReferenceReview() && this.references.accessMessage()));
+  fieldReviewBlocked = computed(() => this.linkBlocked() || this.packetBusy() || this.dirty() || this.stale() || !!(this.guidedReferenceReview() && this.references.accessMessage()));
   error = signal("");
   notice = signal("");
   stale = signal(false);
@@ -281,11 +286,47 @@ export class AppComponent {
     () =>
       !!this.packet() &&
       ["review", "approved"].includes(this.packet()!.status) &&
-      !this.busy() &&
+      !this.busy() && !this.linkBlocked() &&
       !this.stale() && !(this.guidedReferenceReview() && this.references.accessMessage()),
   );
+  private readonly query = new URLSearchParams(window.location.search);
+  readonly reviewLink = readReviewLink(this.query);
+  readonly linkedPanel = viewChild<OperationsPanelComponent>("linkedPanel");
+  readonly linkedFields = viewChild(PacketFieldsComponent);
+  readonly linkBlocked = computed(() => !!this.reviewLink && !this.linkedPanel()?.canEditLinked());
+
+  selectLinked(packet: Packet | null) {
+    if (packet) {
+      this.accept(packet);
+      return;
+    }
+    ++this.historyToken;
+    this.packet.set(null);
+    this.documents.set([]);
+    this.packets.set([]);
+    this.references.load(null);
+    this.history.set([]);
+    this.selectedId.set("");
+    this.dirty.set(false);
+    this.stale.set(false);
+    this.error.set("");
+    this.notice.set("");
+  }
+
+  private closeLinked(packet: Packet) {
+    this.linkedPanel()?.finish(packet);
+    this.selectLinked(null);
+    window.scrollTo(0, 0);
+  }
+
   constructor() {
-    void this.initialize();
+    if (this.reviewLink) {
+      this.classificationAdvanced.set(true);
+      this.loading.set(false);
+    } else {
+      if (this.query.get("queue") === "reviews") this.togglePlatform();
+      void this.initialize();
+    }
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (this.dirty() || this.fieldEditing() || this.catalogDirty()) {
         e.preventDefault();
@@ -382,6 +423,7 @@ export class AppComponent {
   fieldSaved(packet: Packet) {
     const current = this.packet();
     if (this.dirty() || !current || current.id !== packet.id || current.revision + 1 !== packet.revision) return;
+    if (this.reviewLink) return this.closeLinked(packet);
     this.accept(packet);
     this.notice.set("Field correction saved. Review and approve this revision before delivery.");
     if (this.historyOpen()) void this.loadHistory();
@@ -400,6 +442,7 @@ export class AppComponent {
     );
   }
   async open(id: string) {
+    if (this.reviewLink) { window.location.reload(); return; }
     if (this.busy() || !this.mayDiscard()) return;
     const token = ++this.selectionToken;
     clearTimeout(this.timer);
@@ -605,20 +648,22 @@ export class AppComponent {
     this.markDirty();
     this.notice.set(`Page moved to document ${remaining.indexOf(target) + 1}, position ${insertion + 1}.`);
   }
-  async save(approve: boolean) {
+  async save(approve: boolean, clarification?: ClarificationChange) {
     const packet = this.packet();
     if (!packet || !this.editable()) return;
+    if (clarification && (this.dirty() || this.fieldEditing())) return;
+    if (approve && packet.clarification && !packet.clarification.resolution) return;
     this.packetBusy.set(true);
     this.error.set("");
     try {
-      await this.persistReview(packet, approve);
+      await this.persistReview(packet, approve, clarification);
     } catch (e) {
       if (this.packet() === packet) this.reviewFailure(e, "Could not save. Your edits are preserved.");
     } finally {
       this.packetBusy.set(false);
     }
   }
-  private async persistReview(packet: Packet, approve: boolean): Promise<Packet> {
+  private async persistReview(packet: Packet, approve: boolean, clarification?: ClarificationChange): Promise<Packet> {
     const ids = this.documents().flatMap((d) => d.pageIds);
     if (
       ids.length !== packet.pages.length ||
@@ -629,13 +674,18 @@ export class AppComponent {
         "Every source page must belong to exactly one document. Refresh the packet to recover.",
       );
     }
-    const review = { revision: packet.revision, documents: this.documents(), approve };
+    const review = { revision: packet.revision, documents: this.documents(), approve, clarification };
     const put = () => firstValueFrom(this.http.put<Packet>("/api/packets/" + encodeURIComponent(packet.id) + "/review", review, { headers: this.headers }));
     const saved = this.guidedReferenceReview()
       ? await this.references.withClaim(packet, () => this.packet() === packet && this.documents() === review.documents, put)
       : await put();
     if (this.packet() !== packet || saved.id !== packet.id || saved.revision !== packet.revision + 1)
       throw new Error("Could not confirm the saved revision. Refresh the packet.");
+    if (this.reviewLink) {
+      if (!['review', 'approved'].includes(saved.status)) throw new Error("Could not confirm review status.");
+      this.closeLinked(saved);
+      return saved;
+    }
     const accepted = this.accept(saved);
     this.notice.set(saved.status === "approved" ? "Packet approved."
       : packet.status === "approved" ? "Changes saved. Previous approval was cleared; approve this revised packet to export." : "Draft saved.");
@@ -676,9 +726,13 @@ export class AppComponent {
       this.packetBusy.set(false);
     }
   }
+  readonly held = computed(() => {
+    const clarification = this.packet()?.clarification;
+    return !!clarification && !clarification.resolution;
+  });
   async lifecycle(action: "reprocess" | "cancel") {
     const p = this.packet();
-    if (!p || this.busy() || this.stale()) return;
+    if (!p || this.busy() || this.stale() || (action === "reprocess" && this.held())) return;
     const active = ["queued", "processing"].includes(p.status);
     if ((action === "cancel" && !active) || (action === "reprocess" && active))
       return;
@@ -736,10 +790,12 @@ export class AppComponent {
       if (saving) current = await this.persistReview(initial, false);
       saving = false;
       if (!stillSelected() || this.selectedDoc()?.businessReference !== doc.businessReference) return;
-      // A draft completes the old claim. Open and claim the exact saved revision.
-      await this.references.withClaim(current, stillSelected, () => selection
+      const check = () => selection
         ? this.references.verify(current, selection.result, selection.recordId)
-        : this.references.lookup(current, doc));
+        : this.references.lookup(current, doc);
+      // Linked reviews use the explicitly claimed lease. Never open or reclaim one implicitly.
+      if (this.reviewLink) await check();
+      else await this.references.withClaim(current, stillSelected, check);
     } catch (e) {
       if (stillSelected()) {
         const validation = e instanceof HttpErrorResponse && e.status === 400;

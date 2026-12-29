@@ -5,7 +5,7 @@ import { firstValueFrom } from "rxjs";
 import { WorkflowCapabilities } from "./models";
 import { apiError } from "./workflow-store";
 
-type Capability = keyof WorkflowCapabilities;
+type Capability = Exclude<keyof WorkflowCapabilities, 'clarifications'>;
 interface DefinitionChoice { definition: { id: string; version: number }; sha256: string }
 interface TemplateChoice { template: { id: string; version: number; label: string }; sha256: string }
 interface DatasetChoice { id: string; version: number; hash: string; name: string; synthetic: boolean }
@@ -23,6 +23,7 @@ interface FlowChoice { id: string; revision: number; definition: Record<string, 
     <button type="button" (click)="load()" [disabled]="loading()">{{ loading() ? 'Loading definitions…' : 'Load capability definitions' }}</button>
     @if (error()) { <p role="alert">{{ error() }}</p> }
     <fieldset [disabled]="disabled()">
+      <label class="toggle"><input type="checkbox" [ngModel]="!!value()?.clarifications" (ngModelChange)="setClarifications($event)" />Allow packet clarification holds</label>
       <div class="group">
         <label class="toggle"><input type="checkbox" [ngModel]="enabled('reference')" (ngModelChange)="toggle('reference',$event)" />Verify business references</label>
         @if (enabled('reference')) {
@@ -105,6 +106,12 @@ export class CapabilityEditorComponent {
   definitions = signal<DefinitionChoice[]>([]); templates = signal<TemplateChoice[]>([]);
   datasets = signal<DatasetChoice[]>([]); flows = signal<FlowChoice[]>([]);
   nonempty = (value: string) => value.trim().length > 0;
+  setClarifications(enabled: boolean) {
+    if (this.disabled()) return;
+    const next: WorkflowCapabilities = { ...this.value() };
+    if (enabled) next.clarifications = true; else delete next.clarifications;
+    this.valueChange.emit(Object.keys(next).length ? next : null);
+  }
   enabled(key: Capability) { return !!this.value()?.[key]; }
   get(key: Capability, field: string, fallback: any): any { return this.value()?.[key]?.[field] ?? fallback; }
   list(key: Capability, field: string): string[] { const v = this.get(key, field, []); return Array.isArray(v) ? v : []; }

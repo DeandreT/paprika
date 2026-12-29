@@ -7,7 +7,9 @@ public static class PlatformReleaseGate
     public static void Ensure(Store store, Packet packet)
     {
         if (
-            packet.EffectiveWorkflow.Capabilities?.Reference?.RequireVerified != true
+            packet.Clarification is not { Resolution: null }
+            && packet.EffectiveWorkflow.Capabilities?.Clarifications != true
+            && packet.EffectiveWorkflow.Capabilities?.Reference?.RequireVerified != true
             && packet.EffectiveWorkflow.Capabilities?.Extraction is null
         )
             return;
@@ -35,6 +37,19 @@ public static class PlatformReleaseGate
         bool? allVerified = null
     )
     {
+        if (packet.Clarification is { Resolution: null })
+            return ("clarification", "Resolve the clarification before releasing this packet.");
+        if (packet.EffectiveWorkflow.Capabilities?.Clarifications == true)
+        {
+            // An output worker may still hold a previously approved snapshot.
+            var current = Store.Read(c, tx, packet.Id);
+            if (
+                current is not { Status: "approved" }
+                || current.Revision != packet.Revision
+                || current.Clarification is { Resolution: null }
+            )
+                return ("approval", "Release requires the current approved revision.");
+        }
         if (ExtractionPlatform.Blockers(c, tx, packet).FirstOrDefault() is { } error)
             return ("extraction", error);
         if (

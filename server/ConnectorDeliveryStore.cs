@@ -164,7 +164,11 @@ public sealed class ConnectorDeliveryStore
 
     private void RequireApproved(Packet packet, int revision)
     {
-        if (packet.Revision != revision || packet.Status != "approved")
+        if (
+            packet.Revision != revision
+            || packet.Status != "approved"
+            || packet.Clarification is { Resolution: null }
+        )
             throw new InvalidOperationException(
                 "Delivery requires the exact current approved revision."
             );

@@ -90,6 +90,10 @@
               }
               <label>Document type<select data-testid="guided-document-type" [ngModel]="doc.type" (ngModelChange)="w.change(doc.id, 'type', $event)" [disabled]="!w.editable()">@for (type of w.reviewTypes(); track type.id) { <option [value]="type.id">{{ type.label }}</option> }</select></label>
               <label [class.required-field]="w.shipmentRequired()">{{ w.referenceLabel() }}<input data-testid="guided-reference" [ngModel]="doc.businessReference" (ngModelChange)="w.change(doc.id, 'businessReference', $event)" [disabled]="!w.editable()" [placeholder]="w.referenceHint()" [required]="w.shipmentRequired()" [attr.aria-invalid]="w.shipmentRequired() && doc.type !== 'unknown' && !doc.businessReference.trim()" /></label>
+              @if (packet.workflow?.capabilities?.clarifications) {
+                <app-clarification-panel [packet]="packet" [disabled]="!w.editable() || w.dirty() || w.fieldEditing()"
+                  (decide)="w.save(false, $event)" />
+              }
               @if (w.guidedReferenceReview()) {
                 @let noun = w.shipmentRequired() ? 'shipment' : 'reference';
                 <div class="shipment-check" role="status" data-testid="shipment-check">
@@ -163,8 +167,11 @@
         } @else { <p>No document groups are available.</p><button mat-button (click)="w.setClassificationAdvanced(true)">Open Advanced</button> }
       } @else if (w.classificationStage() === 'approve') {
         <h3>Confirm the document groups</h3>
+        @if (packet.clarification && !packet.clarification.resolution) {
+          <p class="warning" role="alert">Return to review and resolve the packet hold before approving.</p>
+        }
         <ul class="guided-summary">@for (doc of w.documents(); track doc.id; let index = $index) { <li [class.needs-check]="w.classification(doc)?.uncertain"><div><strong>{{ index + 1 }} · {{ w.label(doc.type) }}@if (w.classification(doc); as score) { @if (!score.changed) { <span class="small muted"> · {{ score.percent }}%</span> } @if (score.uncertain) { <span class="confidence-chip uncertain small">Check</span> } }</strong><p class="small muted">{{ doc.pageIds.length }} pages{{ doc.businessReference ? ' · ' + (w.shipmentRequired() ? 'Shipment ' : '') + doc.businessReference : (w.shipmentRequired() && doc.type !== 'unknown' ? ' · Shipment ID missing' : '') }}</p></div><button mat-button (click)="w.selectDocument(index)" [disabled]="w.busy()">Edit document {{ index + 1 }}</button></li> }</ul>
-        <div class="wizard-navigation"><button mat-stroked-button (click)="w.classificationStage.set('review')" [disabled]="w.busy()">Back to review</button><button mat-flat-button data-testid="guided-approve" (click)="approve()" [disabled]="!w.editable() || !w.documents().length || w.missingShipments().length > 0">Approve packet</button></div>
+        <div class="wizard-navigation"><button mat-stroked-button (click)="w.classificationStage.set('review')" [disabled]="w.busy()">Back to review</button><button mat-flat-button data-testid="guided-approve" (click)="approve()" [disabled]="!w.editable() || !w.documents().length || w.missingShipments().length > 0 || (!!packet.clarification && !packet.clarification.resolution)">Approve packet</button></div>
         @if (w.missingShipments().length) { <p class="warning" role="alert">Add a Shipment ID to {{ w.missingShipments().length === 1 ? 'one document' : w.missingShipments().length + ' documents' }} before approving.</p> }
         @if (w.referencesNeedReview()) { <p class="warning">Approval records your review. This workflow also requires verified references for every document before export or delivery.</p> }
         @if (w.error()) { <button mat-button (click)="w.setClassificationAdvanced(true)" [disabled]="w.busy()">Open Advanced tools</button> }

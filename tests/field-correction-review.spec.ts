@@ -64,6 +64,41 @@ async function makePacket(request: APIRequestContext): Promise<Packet> {
   return packet;
 }
 
+test('linked review renews the lease without dropping an open field correction', async ({ page, request }) => {
+  const packet = await makePacket(request);
+  await page.goto(`/?review=${packet.id}&revision=${packet.revision}`);
+  await page.getByRole('button', { name: 'Claim', exact: true }).click();
+  const renew = page.getByRole('button', { name: 'Renew lease' });
+  await expect(renew).toBeEnabled();
+  const row = page.locator('[data-testid="review-field"][data-field="dock"]');
+  await row.getByTestId('field-edit').click();
+  await row.getByTestId('field-category').selectOption('transcription');
+  await row.getByTestId('field-value').fill('Example');
+  await row.getByTestId('field-note').fill('Read the original.');
+  await expect(page.getByRole('button', { name: 'Release', exact: true })).toBeDisabled();
+  const renewed = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/renew'));
+  await renew.click();
+  expect((await renewed).ok()).toBeTruthy();
+  await expect(row.getByTestId('field-save')).toBeEnabled();
+  await expect(row.getByTestId('field-value')).toHaveValue('Example');
+  await expect(row.getByTestId('field-note')).toHaveValue('Read the original.');
+  await expect(page.getByRole('button', { name: 'Release', exact: true })).toBeDisabled();
+
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const path = `**/api/extraction/${packet.id}/corrections`;
+  await page.route(path, async route => { await gate; await route.continue(); });
+  const started = page.waitForRequest(path);
+  try {
+    await row.getByTestId('field-save').click();
+    await started;
+    await expect(renew).toBeDisabled();
+  } finally {
+    resume();
+  }
+  await expect(page.getByRole('link', { name: 'Open current review' })).toBeVisible();
+});
+
 async function openGuidedReview(page: Page, packet: Packet) {
   await page.goto('/');
   await page.getByTestId('existing-packets').click();

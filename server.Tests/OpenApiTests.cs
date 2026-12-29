@@ -198,10 +198,36 @@ public sealed class OpenApiTests
             using var demoResponse = await client.SendAsync(demoRequest);
             demoResponse.EnsureSuccessStatusCode();
             using var demo = JsonDocument.Parse(await demoResponse.Content.ReadAsStringAsync());
+            Assert.True(packet.TryGetProperty("clarification", out _));
+            Assert.DoesNotContain(packetSchema.GetProperty("required").EnumerateArray(), key =>
+                key.GetString() == "clarification"
+            );
+            Assert.False(demo.RootElement.TryGetProperty("clarification", out _));
+            var properties = packet.EnumerateObject().Select(p => p.Name).Order();
             Assert.Equal(
-                packet.EnumerateObject().Select(p => p.Name).Order(),
+                properties.Where(name => name != "clarification"),
                 demo.RootElement.EnumerateObject().Select(p => p.Name).Order()
             );
+
+            var held = new Packet
+            {
+                Status = "review",
+                Workflow = WorkflowRegistry.Legacy() with
+                {
+                    Capabilities = new(Clarifications: true),
+                },
+                Clarification = new(new(1, "Check page order.", "reviewer", DateTimeOffset.UtcNow)),
+            };
+            factory.Services.GetRequiredService<Store>().Save(held);
+            using var current = JsonDocument.Parse(
+                await client.GetStringAsync($"/api/packets/{held.Id}")
+            );
+            Assert.Equal(
+                properties,
+                current.RootElement.EnumerateObject().Select(p => p.Name).Order()
+            );
+            var hold = current.RootElement.GetProperty("clarification").GetProperty("hold");
+            Assert.Equal(held.Clarification.Hold.Reason, hold.GetProperty("reason").GetString());
         }
         finally
         {

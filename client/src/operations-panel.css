@@ -16,3 +16,8 @@ summary { cursor: pointer; font-weight: 600; }
 .muted { color: var(--app-muted); font-size: .9rem; }
 .error { color: var(--app-error); }
 .metrics { font-weight: 600; }
+a { color: var(--app-accent); text-decoration: underline; }
+.linked { padding: 0; overflow-wrap: anywhere; }
+.linked input { min-width: 0; width: 100%; }
+.linked label { min-width: 0; }
+.linked header { gap: .4rem; }

@@ -8,6 +8,8 @@ Start with the [Windows source launcher](../README.md#first-run-on-windows) or [
 
 For reviewers: [upload, review, approve and export a packet](classification-guide.md). During review you can [correct a field against its source](extraction-platform.md#review-a-field), [check a shipment or business reference](classification-guide.md#check-a-reference), or [move pages between documents](classification-guide.md#reorganize-pages).
 
+[Share an exact review revision](reviewer-links.md) or [put a packet on hold for clarification](clarifications.md).
+
 ## Configure a workflow
 
 - [Define document types and splitting rules](workflows.md), preview a draft and publish it. For Live processing, [choose the page reader and classifier](providers.md).

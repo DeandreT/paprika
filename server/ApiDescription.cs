@@ -35,7 +35,11 @@ public sealed record PacketResponse(
     WorkflowSnapshot Workflow,
     bool TestRun,
     PacketAttachmentResponse[] Attachments,
-    PacketReviewSourceResponse[] ReviewSources
+    PacketReviewSourceResponse[] ReviewSources,
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+        Clarification? Clarification = null
 )
 {
     // Extraction runs hash the entire frozen workflow, including its catalog hash.
@@ -77,7 +81,8 @@ public sealed record PacketResponse(
                     s.Sha256,
                     s.Origin
                 ))
-                .ToArray()
+                .ToArray(),
+            p.Clarification
         );
 }
 
@@ -137,6 +142,7 @@ public static class ApiDescription
                     {
                         schema.Required ??= new HashSet<string>();
                         schema.Required.Add("workflowSha256");
+                        schema.Required.Remove("clarification");
                         digest.ReadOnly = true;
                         digest.Pattern = "^[0-9a-f]{64}$";
                         digest.Description =

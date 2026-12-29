@@ -71,6 +71,7 @@ export interface Document {
 }
 export interface Packet {
   workflow?: WorkflowSnapshot;
+  clarification?: import('./reference-panel.clarification').Clarification | null;
   testRun: boolean;
   id: string;
   name: string;
@@ -96,6 +97,7 @@ export type SplitMode = "inherit" | "classifier" | "separate" | "consecutive" | 
 export interface SplitPolicy { mode: SplitMode; pageCount: number; pattern: string }
 export interface TypeConfig { keywords: string[]; instructions: string; split: SplitPolicy }
 export interface WorkflowCapabilities {
+  clarifications?: boolean;
   quality?: Record<string, unknown> | null;
   training?: Record<string, unknown> | null;
   reviewCollection?: Record<string, unknown> | null;

@@ -1,6 +1,10 @@
 <div class="app-context">
   <h1>{{ managerOpen() ? 'Workflows' : classificationAdvanced() ? 'Documents' : packet()?.name || 'Classify paperwork' }}</h1>
+  @if (reviewLink) {
+    <a mat-button href="/?queue=reviews">Back to review queue</a>
+  } @else {
   <button mat-button data-testid="app-menu-toggle" [matMenuTriggerFor]="applicationMenu" aria-label="Open application menu">☰ <span>Menu</span></button>
+  }
 </div>
 <mat-menu #applicationMenu="matMenu" class="application-menu" xPosition="before">
   <div class="menu-brand">paprika</div>
@@ -75,7 +79,7 @@
 }
 @if (error()) {
 <div class="alert error" role="alert" data-testid="error-message">
-  {{ error() }} @if (!config()) {
+  {{ error() }} @if (!config() && !reviewLink) {
   <button mat-button (click)="initialize()" [disabled]="loading()">
     Reconnect
   </button>
@@ -92,8 +96,14 @@
 }
 @if (!managerOpen() && !classificationAdvanced()) { <app-classification-wizard [workspace]="this" /> }
 @if (classificationAdvanced()) {
-<main class="workspace" [hidden]="managerOpen()">
+<main class="workspace" [class.review-message]="reviewLink && !packet()" [hidden]="managerOpen()">
   <aside class="inbox">
+    @if (reviewLink === 'invalid') {
+      <p role="alert">Invalid review link. Check the packet and revision.</p>
+    } @else if (reviewLink) {
+      <app-operations-panel #linkedPanel [link]="reviewLink" [editing]="dirty() || fieldEditing()" [saving]="packetBusy() || !!linkedFields()?.saving()"
+        (selected)="selectLinked($event)" />
+    } @else {
     <div class="inbox-intake">
       <label>Intake workflow<select data-testid="workflow-select" [ngModel]="workflowSelection()" (ngModelChange)="workflowSelection.set($event)" [disabled]="busy() || workflows.loading() || !!pendingUpload()">
         <option value="">Default: {{ workflows.defaultEntry()?.name || 'Unavailable' }}{{ workflows.defaultEntry() ? ' v' + workflows.defaultEntry()!.version : '' }}</option>
@@ -187,7 +197,9 @@
          >PDF, PNG, JPG, ZIP, DOCX, XLSX · {{ config()?.maxUploadMb ?? 25 }} MB per upload</span
       >
     </div>
+    }
   </aside>
+  @if (!reviewLink || packet()) {
   <section class="review-area" aria-label="Document review">
     @if (packet(); as p) {
     <div class="packet-heading">
@@ -214,6 +226,7 @@
       </details>
     }
     @if (p.testRun) { <div class="demo-banner">TEST PREVIEW · Saved draft simulation · Export includes test provenance · Delivery unavailable</div> }
+    @if (!reviewLink) {
     <div class="lifecycle-actions">
       @if (p.parentPacketId) {
       <button mat-button (click)="open(p.parentPacketId)" [disabled]="busy()">
@@ -229,7 +242,7 @@
         Cancel processing
       </button>
       } @else {
-      <label>Reprocess workflow<select data-testid="reprocess-workflow" [ngModel]="reprocessSelection()" (ngModelChange)="reprocessSelection.set($event)" [disabled]="busy() || stale()">
+      <label>Reprocess workflow<select data-testid="reprocess-workflow" [ngModel]="reprocessSelection()" (ngModelChange)="reprocessSelection.set($event)" [disabled]="busy() || stale() || held()">
         <option value="">Keep parent workflow snapshot</option>
         @for (workflow of workflows.published(); track refKey(workflow)) { <option [value]="refKey(workflow)">{{ workflow.name }} · v{{ workflow.version }}</option> }
       </select></label>
@@ -237,12 +250,13 @@
         mat-stroked-button
         data-testid="reprocess-packet"
         (click)="lifecycle('reprocess')"
-        [disabled]="busy() || stale()"
+        [disabled]="busy() || stale() || held()"
       >
         Reprocess as new run
       </button>
       }
     </div>
+    }
     @if (p.mode === "demo") {
     <div class="demo-banner">
       <strong>DEMO</strong><span>Synthetic sample · no model calls</span>
@@ -338,6 +352,10 @@
       </p>
     </div>
     } @else {
+    @if (p.workflow?.capabilities?.clarifications) {
+      <app-clarification-panel [packet]="p" [disabled]="!editable() || dirty() || fieldEditing()"
+        (decide)="save(false, $event)" />
+    }
     <div class="review-instruction">
       <span>DOCUMENT GROUPS</span
       ><span>Drag pages to reorder or move between documents</span>
@@ -456,6 +474,26 @@
       Drop a page here to create a new document
     </div>
     </div>
+    @if (reviewLink && referencePolicy() && selectedDoc(); as doc) {
+      <section aria-label="Selected document reference">
+        <h3>{{ referenceLabel() }} · {{ doc.businessReference || 'Unassigned' }}</h3>
+        @if (dirty()) { <p>Save changes and open the new revision before checking references.</p> }
+        @else if (references.readError()) { <p role="alert">{{ references.readError() }}</p> }
+        @else if (selectedReference(); as result) {
+          <p>{{ result.status }} @if (result.synthetic) { · Synthetic records }</p>
+          @for (match of result.matches; track $index) {
+            <p>{{ match.recordId }} · {{ match.label }}
+              @if (result.status === 'candidate' || result.status === 'ambiguous') {
+                <button mat-stroked-button (click)="checkShipment({ result: result, recordId: match.recordId })"
+                  [disabled]="!editable() || !doc.businessReference.trim() || duplicateRecordIds().has(match.recordId)">Verify record</button>
+              }
+            </p>
+          }
+        }
+        <button mat-stroked-button (click)="checkShipment()" [disabled]="!editable() || dirty() || !doc.businessReference.trim()">Check reference</button>
+        @if (referencesNeedReview()) { <p>Release requires verified references for all documents.</p> }
+      </section>
+    }
     @if (p.workflow?.capabilities?.extraction && !platformOpen()) {
       @if (dirty()) { <p class="small muted">Save the document changes before editing extracted fields.</p> }
       <app-packet-fields [packet]="p" [disabled]="fieldReviewBlocked()" (editingChanged)="fieldEditing.set($event)" (saved)="fieldSaved($event)" (reloadPacket)="open(p.id)" />
@@ -491,19 +529,23 @@
           data-testid="save-review"
           [disabled]="!editable() || !dirty()"
         >
-          Save draft</button
-        ><button
+          {{ reviewLink && p.status === 'approved' ? 'Save correction for review' : 'Save draft' }}
+        </button>
+        @if (!reviewLink || p.status !== 'approved') {
+        <button
           mat-flat-button
           (click)="save(true)"
           data-testid="approve-review"
           [disabled]="
                 !editable() ||
                 !documents().length ||
+                (!!p.clarification && !p.clarification.resolution) ||
                 (p.status === 'approved' && !dirty())
               "
         >
           Approve packet
         </button>
+        }
         @if (p.status === "approved" && !dirty() && !fieldEditing()) {
         <a mat-stroked-button [href]="exportUrl()" data-testid="export-packet"
           >↓ Export ZIP</a
@@ -521,7 +563,7 @@
       </div>
     </div>
     }
-    <app-delivery [packet]="p" [dirty]="dirty()" [busy]="busy() || stale()" />
+    @if (!reviewLink) { <app-delivery [packet]="p" [dirty]="dirty()" [busy]="busy() || stale()" /> }
     } @else {
     <div class="empty-state">
       <div class="paper-illustration" aria-hidden="true">
@@ -662,6 +704,7 @@
     </div>
     }
   </aside>
+  }
 </main>
-@if (!managerOpen()) { <app-operations /> }
+@if (!managerOpen() && !reviewLink) { <app-operations /> }
 }

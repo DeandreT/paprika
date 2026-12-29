@@ -4,6 +4,7 @@ import { MatButtonModule } from "@angular/material/button";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { PagePreviewComponent } from "./pdf-preview";
 import { PacketFieldsComponent } from "./packet-fields";
+import { ClarificationPanelComponent } from "./reference-panel.clarification";
 import type { AppComponent } from "./app";
 
 // A focused view of the existing workspace controller: uploads, revisions and approval
@@ -11,7 +12,7 @@ import type { AppComponent } from "./app";
 @Component({
   selector: "app-classification-wizard",
   standalone: true,
-  imports: [FormsModule, MatButtonModule, MatProgressBarModule, PagePreviewComponent, PacketFieldsComponent],
+  imports: [FormsModule, MatButtonModule, MatProgressBarModule, PagePreviewComponent, PacketFieldsComponent, ClarificationPanelComponent],
   templateUrl: "./classification-wizard.html",
 })
 export class ClassificationWizardComponent {

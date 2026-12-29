@@ -382,6 +382,8 @@ public sealed class Store
         var parent = JsonSerializer.Deserialize<Packet>(json, Contract.Json)!;
         if (parent.Revision != revision)
             return (null, 409, "Revision changed. Reload the packet.");
+        if (parent.Clarification is { Resolution: null })
+            return (null, 409, "Resolve the clarification before reprocessing.");
         if (parent.Status is "queued" or "processing")
             return (null, 409, "Active packets cannot be reprocessed.");
         WorkflowSnapshot workflow;
@@ -744,6 +746,8 @@ public sealed class Store
             q.Parameters.AddWithValue("$revision", p.Revision);
             q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(p, Contract.Json));
             q.ExecuteNonQuery();
+            if (ClarificationReview.Apply(p, r, actor ?? "local") is { } failure)
+                return (null, failure.Code, failure.Error);
             bool previouslyApproved = p.Status == "approved";
             p.Documents = r.Documents!;
             foreach (var d in p.Documents)

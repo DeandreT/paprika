@@ -1,5 +1,12 @@
-<section class="operations-platform" aria-label="Shared review operations">
-  <header><h2>Review operations</h2><button type="button" [disabled]="busy()" (click)="refresh()">Refresh</button></header>
+<section class="operations-platform" [class.linked]="link" aria-label="Shared review operations">
+  <header><h2>{{ link ? 'Linked review' : 'Review operations' }}</h2><button type="button" [disabled]="busy() || saving" (click)="reload()">Refresh</button></header>
+  @if (link) {
+    <p>Packet {{ link.packetId }} · revision {{ link.revision }}</p>
+    @if (busy()) { <p role="status">Checking review…</p> }
+    @if (result()) { <p role="status">{{ result() }}</p> }
+    @if (nextReview()) { <a [href]="nextReview()">Open current review</a> }
+    @if (expired()) { <p role="alert">Lease expired. Copy unsaved changes before refreshing.</p> }
+  }
   @if (error()) { <p role="alert" class="error">{{ error() }}</p> }
   @if (session(); as current) {
     @if (!current.authenticated) {
@@ -7,11 +14,19 @@
       <form (ngSubmit)="signIn()"><label>Access token <input name="token" type="password" autocomplete="off" [(ngModel)]="token" /></label><button type="submit" [disabled]="busy() || !token">Sign in</button></form>
       <p class="muted">The token is cleared after sign-in. The session uses an HTTP-only cookie and expires after eight hours.</p>
     } @else {
-      <p>{{ current.mode }} · {{ current.identity?.name }} @if (current.mode === 'shared') { <button type="button" [disabled]="busy()" (click)="signOut()">Sign out</button> }</p>
+      <p>{{ current.mode }} · {{ current.identity?.name }} @if (current.mode === 'shared') { <button type="button" [disabled]="busy() || editing || saving" (click)="signOut()">Sign out</button> }</p>
+      @if (!link) {
       @if (stats(); as counts) { <p class="metrics">Available {{ counts.available }} · Claimed {{ counts.claimed }} · Completed {{ counts.completed }} · Overdue {{ counts.overdue }}</p> }
       <div class="controls"><label><input type="checkbox" [(ngModel)]="showAll" /> All permitted packets</label><label>Lease seconds <input type="number" min="30" max="3600" [(ngModel)]="leaseSeconds" /></label></div>
       <p class="muted">Tasks are ordered by priority, then due date. Claim the current packet revision before saving a review in shared mode. Refresh after a conflict or lease expiry.</p>
       @if (canReview() && packetId && revision > 0) { <button type="button" [disabled]="busy()" (click)="openReview()">Open review task for selected packet</button> }
+      } @else if (tasks().length) {
+        @if (!canReview()) { <p>View only. Reviewer access is required to edit.</p> }
+        @else if (current.mode === 'shared' && !owned(tasks()[0])) {
+          <p role="status">{{ tasks()[0].state === 'claimed' ? 'View only. Refresh after the other claim ends.' : 'Claim this revision before editing.' }}</p>
+        }
+        @else { <p role="status">Saving closes this task. Drafts and corrections need a new review before approval.</p> }
+      }
       @for (task of visibleTasks(); track task.id) {
         <article [class.selected]="task.packetId === packetId">
           <strong>{{ task.workflowId }} · {{ task.state }} · priority {{ task.priority }}</strong>
@@ -19,15 +34,22 @@
           @if (task.claimedBy) { <p>Claimed by {{ task.claimedBy }} until {{ task.leaseUntil | date:'medium' }}</p> }
           @if (task.outcome) { <p>Outcome: {{ task.outcome }}</p> }
           <div class="controls">
-            @if (canReview() && task.state === 'available') { <button type="button" [disabled]="busy()" (click)="change(task, 'claim')">Claim</button> }
-            @if (owned(task)) { <button type="button" [disabled]="busy()" (click)="change(task, 'renew')">Renew lease</button><button type="button" [disabled]="busy()" (click)="change(task, 'release')">Release</button> }
+            @if (!link) {
+              <a [href]="reviewUrl(task.packetId, task.packetRevision)"
+                [attr.aria-label]="'View review for packet ' + task.packetId + ', revision ' + task.packetRevision">View review</a>
+            }
+            @if (canReview() && task.state === 'available') { <button type="button" [disabled]="busy() || saving" (click)="change(task, 'claim')">Claim</button> }
+            @if (owned(task)) {
+              <button type="button" [disabled]="busy() || saving || expired()" (click)="change(task, 'renew')">Renew lease</button>
+              <button type="button" [disabled]="busy() || saving || editing || expired()" (click)="change(task, 'release')">Release</button>
+            }
           </div>
-          @if (administrator() && (task.state === 'available' || task.state === 'claimed')) {
+          @if (!link && administrator() && (task.state === 'available' || task.state === 'claimed')) {
             <details><summary>Set priority and due date</summary><label>Priority <input type="number" min="0" max="100" [(ngModel)]="schedulePriority" /></label><label>Due <input type="datetime-local" [(ngModel)]="scheduleDue" /></label><button type="button" [disabled]="busy()" (click)="schedule(task)">Save schedule</button></details>
           }
           <details><summary>Task history</summary>@for (event of task.history; track event.revision) { <p>{{ event.at | date:'medium' }} · {{ event.actor }} · {{ event.action }} @if (event.outcome) { · {{ event.outcome }} }</p> }</details>
         </article>
-      } @empty { <p>No review tasks in this view.</p> }
+      } @empty { @if (!link) { <p>No review tasks in this view.</p> } }
       @if (retention(); as policy) {
         <details><summary>Retention policy and preview</summary>
           <p>Minimum age: {{ policy.policy.minimumAgeDays }} days. Execution {{ policy.policy.executionEnabled ? 'enabled' : 'disabled' }}. {{ policy.executionMode }}.</p>
