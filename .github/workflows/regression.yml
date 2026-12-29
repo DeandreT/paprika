@@ -1,0 +1,83 @@
+name: Offline regression
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tesseract:
+        description: Also run the real English OCR tests
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.404'
+      - name: Test the backend and offline tools
+        run: |
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet test server.Tests
+          python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Exercise the local OCR engine
+        if: github.event_name == 'workflow_dispatch' && inputs.tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          export PAPRIKA_TEST_TESSERACT_DIRECTORY="$RUNNER_TEMP/ocr"
+          mkdir -p "$RUNNER_TEMP/ocr/tessdata"
+          cp /usr/bin/tesseract "$RUNNER_TEMP/ocr/"
+          cp /usr/share/tesseract-ocr/5/tessdata/eng.traineddata "$RUNNER_TEMP/ocr/tessdata/"
+          PAPRIKA_TEST_TESSERACT_VERSION=$("$RUNNER_TEMP/ocr/tesseract" --version | sed -n '1s/^tesseract v\?//p')
+          export PAPRIKA_TEST_TESSERACT_VERSION
+          python3 scripts/check-tesseract.py
+      - name: Extract Bun from the pinned frontend build image
+        run: |
+          image=oven/bun:1.4.5-debian@sha256:3dddea58e1f8f2240eca906b023fedb944f9a8352515a35309fd0c879fe00aaa
+          container=$(docker create "$image")
+          trap 'docker rm "$container"' EXIT
+          mkdir "$RUNNER_TEMP/bin"
+          docker cp -L "$container:/usr/local/bin/bun" "$RUNNER_TEMP/bin/bun"
+          test "$("$RUNNER_TEMP/bin/bun" --version)" = 1.4.5
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build the same-origin application
+        run: |
+          dotnet publish server/paprika.Api.csproj -c Release -r linux-x64 --self-contained false -o "$RUNNER_TEMP/app"
+          cd client
+          bun install --frozen-lockfile
+          bun run build --configuration production
+          cp -r dist/client/browser "$RUNNER_TEMP/app/wwwroot"
+      - name: Install the locked browser tools
+        working-directory: tests
+        run: |
+          bun install --frozen-lockfile
+          bun run playwright install --with-deps chromium
+      - name: Test field review
+        run: bun test tests/field-review.test.ts
+      - name: Check review, workflow and hosting in Chromium
+        working-directory: tests
+        env:
+          PAPRIKA_TEST_URL: http://127.0.0.1:5080
+          PAPRIKA_TEST_API_URL: http://127.0.0.1:5080
+          paprika__Mode: Simulation
+          paprika__Operations__Mode: local
+        run: |
+          data=$(mktemp -d)
+          paprika__DataDirectory="$data" dotnet "$RUNNER_TEMP/app/paprika.Api.dll" --contentRoot "$RUNNER_TEMP/app" &
+          api=$!
+          trap 'kill "$api" 2>/dev/null || true; wait "$api" || true; rm -rf "$data"' EXIT
+          curl -fsS --retry 60 --retry-connrefused --retry-delay 1 --retry-max-time 60 \
+            --max-time 3 "$PAPRIKA_TEST_URL/health/ready"
+          kill -0 "$api"
+          curl -fsS --max-time 2 "$PAPRIKA_TEST_URL/api/operations-platform/session" | jq -e '.mode == "local"'
+          bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts \
+            classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts hosting.spec.ts openapi.spec.ts
