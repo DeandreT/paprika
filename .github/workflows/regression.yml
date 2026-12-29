@@ -80,4 +80,49 @@ jobs:
           kill -0 "$api"
           curl -fsS --max-time 2 "$PAPRIKA_TEST_URL/api/operations-platform/session" | jq -e '.mode == "local"'
           bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts \
-            classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts hosting.spec.ts openapi.spec.ts
+            classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts workflow-ui.spec.ts \
+            platform-operations.spec.ts platform-reference.spec.ts hosting.spec.ts openapi.spec.ts
+      - name: Check consecutive field corrections with two signed-in users
+        working-directory: tests
+        timeout-minutes: 4
+        env:
+          PAPRIKA_TEST_URL: http://127.0.0.1:5081
+        run: |
+          set -euo pipefail
+          data=$(mktemp -d)
+          cleanup() {
+            if [[ -n ${api:-} ]]; then
+              kill "$api" 2>/dev/null || true
+              wait "$api" || true
+            fi
+            rm -rf "$data"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' INT TERM
+          admin=$(openssl rand -hex 32)
+          reviewer=$(openssl rand -hex 32)
+          HOME="$data" paprika__DataDirectory="$data/packets" paprika__Mode=Simulation \
+            paprika__Hosting__Url="$PAPRIKA_TEST_URL" paprika__Operations__Mode=shared \
+            paprika__Operations__Users__0__Name=admin paprika__Operations__Users__0__Roles__0=administrator \
+            paprika__Operations__Users__0__Token="$admin" \
+            paprika__Operations__Users__1__Name=reviewer paprika__Operations__Users__1__Roles__0=reviewer \
+            paprika__Operations__Users__1__Workflows__0=guided-shared-fields \
+            paprika__Operations__Users__1__Token="$reviewer" \
+            timeout --kill-after=5s 180s dotnet "$RUNNER_TEMP/app/paprika.Api.dll" --contentRoot "$RUNNER_TEMP/app" >/dev/null 2>&1 &
+          api=$!
+          curl -fsS --retry 45 --retry-connrefused --retry-delay 1 --retry-max-time 45 \
+            --max-time 3 "$PAPRIKA_TEST_URL/health/ready"
+          kill -0 "$api"
+          curl -fsS --max-time 2 "$PAPRIKA_TEST_URL/api/operations-platform/session" | jq -e '.mode == "shared"'
+
+          # Keep authenticated traffic out of traces and report only the pass/fail verdict.
+          title='shared Guided field corrections claim each revision and retain the second edit across a claim race'
+          if ! PAPRIKA_SHIPMENT_TEST_ADMIN="$admin" PAPRIKA_SHIPMENT_TEST_REVIEWER="$reviewer" \
+            timeout --kill-after=5s 100s bun run test 'field-correction-review\.spec\.ts$' \
+              --grep " $title$" --trace off --output "$data/results" --reporter=json 2>/dev/null | \
+            jq -se --arg title "$title" 'length == 1 and (.[0] |
+              [.suites[].specs[] | select(.title == $title) | .tests[].results[].status] == ["passed"] and
+              .stats.expected == 1 and .stats.skipped == 0 and .stats.unexpected == 0 and .stats.flaky == 0)' >/dev/null 2>&1; then
+            echo 'Expected exactly one passing shared field correction test.' >&2
+            exit 1
+          fi
