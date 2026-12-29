@@ -120,6 +120,82 @@ class PairedEvaluation(unittest.TestCase):
         self.rows.append(dict(self.rows[1], caseId="copy", file="second.json"))
         self.assertEqual(self.report()["total"]["paprika"]["states"]["duplicate"], 2)
 
+    def test_receipt_reuse_with_missing_or_invalid_evidence(self):
+        receipt = dict(self.rows[0]["businessReceipt"], caseId="delayed", status="rejected")
+        row = dict(caseId="delayed", sourceIds=["only"], side="baseline", state="complete", businessReceipt=receipt)
+        self.rows.append(row)
+        (self.root / "broken.json").write_text("{}")
+        for file, state in (("absent.json", "missingFile"), ("broken.json", "invalid"), (None, "invalid")):
+            with self.subTest(file=file):
+                row["file"] = file
+                total = self.report()["total"]
+                self.assertEqual(total["baseline"]["states"], {"duplicate": 1, state: 1, "blocked": 1})
+                self.assertEqual(total["baseline"]["businessReceipt"], {"unknown": 3})
+                self.assertEqual(total["prediction"]["pages"]["baselineCovered"], 0)
+                self.assertEqual(total["prediction"]["pages"]["paprikaCovered"], 4)
+        receipt["id"] = "other"
+        self.assertEqual(self.report()["total"]["baseline"]["businessReceipt"]["accepted"], 1)
+
+    def test_distinct_files_still_require_distinct_receipts(self):
+        self.batch["cases"].append(dict(self.case, caseId="extra"))
+        (self.root / "extra.json").write_bytes(self.baseline.read_bytes() + b"\n")
+        receipt = dict(self.rows[0]["businessReceipt"], caseId="extra")
+        self.rows.append(dict(self.rows[0], caseId="extra", file="extra.json", businessReceipt=receipt))
+        total = self.report()["total"]
+        self.assertEqual(total["baseline"]["states"]["duplicate"], 2)
+        self.assertEqual(total["baseline"]["businessReceipt"], {"unknown": 4})
+        receipt["id"] = "ack-2"
+        self.assertEqual(self.report()["total"]["baseline"]["businessReceipt"]["accepted"], 2)
+
+    def test_repeated_group_indexes_every_file_and_receipt(self):
+        receipt = dict(self.rows[0]["businessReceipt"], caseId="held")
+        self.rows.append(dict(self.rows[0], caseId="held", file="absent.json", businessReceipt=receipt))
+        self.rows.append(dict(self.rows[2], state="complete", file="capture.json"))
+        total = self.report()["total"]
+        for side in ("baseline", "paprika"):
+            self.assertEqual(total[side]["states"], {"duplicate": 2, "missing": 1})
+            self.assertEqual(total[side]["businessReceipt"], {"unknown": 3})
+        self.assertEqual(total["prediction"]["pages"]["expected"], 7)
+        self.assertEqual(total["prediction"]["pages"]["paired"], 0)
+
+    def test_file_reuse_survives_bad_metadata_and_wrong_originals(self):
+        (self.root / "copy.json").write_bytes(self.baseline.read_bytes())
+        self.rows.append(dict(caseId="delayed", sourceIds=[], side="baseline", state="complete", file="copy.json"))
+        capture = json.loads((self.root / "capture.json").read_text())
+        (self.root / "second.json").write_text(json.dumps(capture, sort_keys=True))
+        self.rows.append(dict(caseId="held", sourceIds=["pair"], side="paprika", state="complete", file="second.json"))
+        total = self.report()["total"]
+        for side in ("baseline", "paprika"):
+            self.assertEqual(total[side]["states"]["duplicate"], 1)
+            self.assertEqual(total[side]["states"]["invalid"], 1)
+            self.assertEqual(total["prediction"]["pages"][side + "Covered"], 0)
+
+    def test_capture_identity_comes_from_payload_not_claimed_checksum(self):
+        capture = json.loads((self.root / "capture.json").read_text())
+        second = self.root / "second.json"
+        self.rows.append(dict(caseId="held", sourceIds=["pair"], side="paprika", state="complete", file=second.name))
+        second.write_text(json.dumps(dict(capture, review={})))
+        self.assertEqual(self.report()["total"]["prediction"]["pages"]["paprikaCovered"], 4)
+        second.write_text(json.dumps(dict(capture, captureSha256="0" * 64)))
+        total = self.report()["total"]
+        self.assertEqual(total["paprika"]["states"], {"duplicate": 1, "invalid": 1, "timeout": 1})
+        self.assertEqual(total["prediction"]["pages"]["paprikaCovered"], 0)
+
+    def test_identity_scope_and_path_confinement(self):
+        self.rows[1]["businessReceipt"] = self.rows[0]["businessReceipt"]
+        outside = self.root.parent / "outside.json"
+        outside.write_bytes(self.baseline.read_bytes())
+        row = dict(caseId="delayed", sourceIds=["only"], side="baseline", state="complete")
+        self.rows.append(row)
+        for file in ("../outside.json", str(outside)):
+            with self.subTest(file=file):
+                row["file"] = file
+                total = self.report()["total"]
+                self.assertEqual(total["baseline"]["states"]["invalid"], 1)
+                for side in ("baseline", "paprika"):
+                    self.assertEqual(total[side]["businessReceipt"]["accepted"], 1)
+                    self.assertEqual(total["prediction"]["pages"][side + "Covered"], 4)
+
     def test_wrong_source_digest_invalidates_both_observations(self):
         self.case["sources"][0]["sha256"] = "0" * 64
         total = self.report()["total"]

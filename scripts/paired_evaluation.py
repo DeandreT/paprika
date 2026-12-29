@@ -2,13 +2,14 @@
 
 import argparse
 import json
+import stat
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from compare_packets import MATCH, check
-from comparison_evidence import (STAGES, documents, file_json, load_baseline, local,
-                                 page_key, positive, read_capture)
+from comparison_evidence import (STAGES, capture_digest, documents, file_json, load_baseline, local,
+                                 page_key, positive, read_capture, sha)
 from evaluate import digest, index_by, nonblank, require
 
 
@@ -39,7 +40,38 @@ def roster(case):
     return list(sources), attachments, labels
 
 
-def observation(root, rows, ids, attachments):
+def index_evidence(root, row, used):
+    """Reserve identities independently of whether the row can be scored."""
+    side = row["side"]
+    key = row["caseId"], side
+    receipt = row.get("businessReceipt")
+    if isinstance(receipt, dict) and nonblank(receipt.get("id")):
+        used[side, "receipt", receipt["id"]].append(key)
+    if "file" not in row:
+        return None
+    rel = Path(row["file"])
+    require(not rel.anchor and ".." not in rel.parts, "Expected a relative path.")
+    path = local(root / rel)
+    require(path.is_relative_to(root) and stat.S_ISREG(path.stat().st_mode), "Expected a local evidence file.")
+    if side == "baseline":
+        capture, fingerprint = None, sha(path.read_bytes())
+    else:
+        capture, fingerprint = file_json(path)
+        # Derive the identity from the payload, never an unverified checksum claim.
+        used[side, "capture", capture_digest(capture)].append(key)
+    used[side, "file", fingerprint].append(key)
+    return path, fingerprint, capture
+
+
+def observation(root, rows, ids, attachments, used):
+    evidence = file_error = None
+    for row in rows:
+        try:
+            evidence = index_evidence(root, row, used)
+        except FileNotFoundError:
+            file_error = "missingFile"
+        except (*INVALID, RuntimeError):  # Path.resolve raises RuntimeError for loops before Python 3.13.
+            file_error = "invalid"
     if len(rows) != 1:
         return {"state": "duplicate" if rows else "missing"}, {}
     row = rows[0]
@@ -63,17 +95,17 @@ def observation(root, rows, ids, attachments):
             require(receipt["caseId"] == row["caseId"] and nonblank(receipt["id"]) and
                     receipt["status"] in ("accepted", "rejected"), "Invalid receipt.")
             info["businessReceipt"] = receipt["status"]
-        rel = Path(row["file"])
-        require(not rel.anchor and ".." not in rel.parts, "Expected a relative path.")
-        path = local(root / rel)
-        require(path.is_relative_to(root), "Not in batch directory.")
+        if file_error:
+            return {"state": file_error}, {}
+        require(evidence is not None, "Missing evidence path.")
+        path, fingerprint, capture = evidence
         if row["side"] == "baseline":
-            actual, _, stages, fingerprint = load_baseline(path)
+            actual, _, stages, checked = load_baseline(path)
+            require(checked == fingerprint, "Baseline changed while scoring.")
             require(actual == attachments, "Wrong originals.")
             info["lineageUnavailable"] = [k for k, v in stages.items() if v and v["lineage"] == "unavailable"]
             stages = {k: v["documents"] for k, v in stages.items() if v and v["lineage"] == "originalPages"}
         else:
-            capture, fingerprint = file_json(path)
             provenance, stages, _ = read_capture(capture, attachments)
             info["captureSha256"] = provenance["captureSha256"]
         info["fileSha256"] = fingerprint
@@ -173,12 +205,8 @@ def evaluate(path):
         ids, attachments, labels = roster(case)
         for side in SIDES:
             key = case_id, side
-            info, stages = observation(path.parent, rows[key], ids, attachments)
+            info, stages = observation(path.parent, rows[key], ids, attachments, used)
             evidence[key] = info, stages, labels
-            if "fileSha256" in info:
-                used[side, "file", info.get("captureSha256", info["fileSha256"])].append(key)
-            if "businessReceipt" in info:
-                used[side, "receipt", rows[key][0]["businessReceipt"]["id"]].append(key)
     duplicates = {key for keys in used.values() if len(keys) > 1 for key in keys}
     results = []
     cohorts = defaultdict(list)
@@ -188,7 +216,7 @@ def evaluate(path):
         for side in SIDES:
             key = case_id, side
             info, stages, labels = evidence[key]
-            if key in duplicates:
+            if key in duplicates and info["state"] == "complete":
                 info, stages = {"state": "duplicate"}, {}
             result[side] = info
             outcomes[side] = stages
