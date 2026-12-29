@@ -1,0 +1,36 @@
+{
+  "schema": "paired-evaluation/v1",
+  "cases": [
+    {
+      "caseId": "mixed", "cohort": "repeated-pages",
+      "sources": [
+        {"sourceId": "first", "name": "sample.pdf", "pageCount": 2, "sha256": "fbac86af918cccb29df5452247d27a7d927940123b1e296084f0ef0701ae17cf"},
+        {"sourceId": "copy-a", "name": "sample.pdf", "pageCount": 1, "sha256": "72c99a8242c09f3a385761adf8bc7b7feebd0753e81be3300c82511f69816959"},
+        {"sourceId": "copy-b", "name": "sample.pdf", "pageCount": 1, "sha256": "72c99a8242c09f3a385761adf8bc7b7feebd0753e81be3300c82511f69816959"}
+      ],
+      "expected": [
+        {"type": "invoice", "pages": [{"sourceOrdinal": 1, "pageNumber": 1}, {"sourceOrdinal": 1, "pageNumber": 2}],
+         "shipment": {"businessReference": "SAMPLE-A", "candidates": ["SAMPLE-A"], "lookupStatus": "candidate", "recordIds": ["sample-1"]}},
+        {"type": "pod", "pages": [{"sourceOrdinal": 2, "pageNumber": 1}], "shipment": {"candidates": ["SAMPLE-B"]}},
+        {"type": "pod", "pages": [{"sourceOrdinal": 3, "pageNumber": 1}], "shipment": {"candidates": ["SAMPLE-B"]}}
+      ]
+    },
+    {
+      "caseId": "delayed", "cohort": "single-page",
+      "sources": [{"sourceId": "only", "name": "sample.pdf", "pageCount": 1, "sha256": "72c99a8242c09f3a385761adf8bc7b7feebd0753e81be3300c82511f69816959"}],
+      "expected": [{"type": "pod", "pages": [{"sourceOrdinal": 1, "pageNumber": 1}]}]
+    },
+    {
+      "caseId": "held",
+      "sources": [{"sourceId": "pair", "name": "sample.pdf", "pageCount": 2, "sha256": "fbac86af918cccb29df5452247d27a7d927940123b1e296084f0ef0701ae17cf"}],
+      "expected": [{"type": "invoice", "pages": [{"sourceOrdinal": 1, "pageNumber": 1}, {"sourceOrdinal": 1, "pageNumber": 2}]}]
+    }
+  ],
+  "observations": [
+    {"caseId": "mixed", "sourceIds": ["first", "copy-a", "copy-b"], "side": "baseline", "state": "complete", "file": "baseline.json",
+     "humanSeconds": 22, "transport": "sent", "businessReceipt": {"id": "ack-1", "caseId": "mixed", "status": "accepted"}},
+    {"caseId": "mixed", "sourceIds": ["first", "copy-a", "copy-b"], "side": "paprika", "state": "complete", "file": "capture.json", "transport": "sent"},
+    {"caseId": "delayed", "sourceIds": ["only"], "side": "paprika", "state": "timeout"},
+    {"caseId": "held", "sourceIds": ["pair"], "side": "baseline", "state": "blocked", "humanSeconds": 8}
+  ]
+}
