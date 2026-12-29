@@ -107,6 +107,9 @@
                 <button mat-button type="button" data-testid="field-cancel" (click)="cancel()">Cancel</button>
               </div>
             </fieldset>
+            @if (guided() && disabled() && !saving()) {
+              <button mat-button type="button" (click)="cancel()">Discard field edit</button>
+            }
           } @else if (currentRun()) {
             <button mat-button type="button" data-testid="field-edit" (click)="edit(doc.id, field)" [disabled]="disabled() || !!draft()">Edit field</button>
           }

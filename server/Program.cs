@@ -377,10 +377,13 @@ api.MapPut(
             var result = store.Review(
                 id,
                 review,
+                out var conflict,
                 OperationsAccess.Actor(context),
                 operations,
                 quality
             );
+            if (conflict != null)
+                return Results.Conflict(conflict);
             return result.Packet is { } p
                 ? Results.Ok(Public(p))
                 : Results.Json(new { error = result.Error }, statusCode: result.Code);
@@ -389,12 +392,12 @@ api.MapPut(
     .WithName("SaveReview")
     .WithSummary("Save or approve a complete review revision")
     .WithDescription(
-        "Send the current revision and every page exactly once in nonempty documents. Stale revisions return 409. Editing a previously approved packet invalidates its approval even when approve=true; approve the new revision separately. Client reviewReasons are not authoritative."
+        "Send the current revision and every page exactly once in nonempty documents. Stale revisions return 409. A 409 with reason extractionIncomplete and the submitted revision means approval rolled back; save a draft and correct the fields. Editing a previously approved packet invalidates its approval even when approve=true; approve the new revision separately. Client reviewReasons are not authoritative."
     )
     .Produces<PacketResponse>()
     .Produces<ApiError>(400)
     .Produces<ApiError>(404)
-    .Produces<ApiError>(409)
+    .Produces<ReviewConflict>(409)
     .Produces<ApiError>(413)
     .Produces(415);
 api.MapGet("/packets/{id}/sources/{sourceId}", (string id, string sourceId, Store store) =>

@@ -6,6 +6,8 @@ import type { Packet, Page as SourcePage } from '../client/src/models';
 import type { ExtractionHistory } from '../client/src/field-review';
 import { jsonFromZip } from './export-zip';
 import { textPdf } from './fixtures';
+import { menuAction } from './navigation';
+import type { ReviewTask } from '../client/src/operations-panel';
 
 const headers = { 'X-paprika': '1' };
 const proofDir = process.env.PAPRIKA_FIELD_REVIEW_PROOF_DIR;
@@ -27,10 +29,10 @@ async function json<T>(response: APIResponse): Promise<T> {
   return response.json();
 }
 
-async function makePacket(request: APIRequestContext, clarifications = false): Promise<Packet> {
+async function makePacket(request: APIRequestContext, clarifications = false, shared = false): Promise<Packet> {
   const suffix = randomUUID().slice(0, 8);
   const definitionId = `dock-fields-${suffix}`;
-  const workflowId = `field-review-${suffix}`;
+  const workflowId = shared ? 'guided-shared-fields' : `field-review-${suffix}`;
   const definition = await json<{ sha256: string }>(await request.post('/api/extraction/definitions', { headers, data: {
     id: definitionId, version: 1, documentType: 'invoice', tables: [],
     fields: [
@@ -191,6 +193,130 @@ async function saveCorrection(page: Page, row: Locator, packetId: string, note: 
   expect(response.ok(), await response.text()).toBe(true);
   await expect(row.getByTestId('field-edit')).toBeVisible();
 }
+
+test('Advanced split keeps the draft editable after incomplete extraction and approves after correction', async ({ page, request }) => {
+  const packet = await makePacket(request);
+  await openGuidedReview(page, packet);
+  await menuAction(page, 'classification-advanced');
+  await page.getByTestId('page-item').nth(1).click();
+  await page.getByLabel('Move page to document').selectOption('new');
+  await expect(page.getByTestId('document-pages')).toHaveCount(2);
+  const review = `/api/packets/${packet.id}/review`;
+  const rejected = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith(review));
+  await page.getByTestId('approve-review').click();
+  const response = await rejected;
+  expect(response.status()).toBe(409);
+  expect(await response.json()).toMatchObject({ reason: 'extractionIncomplete', revision: packet.revision });
+  await expect(page.getByRole('alert')).toContainText('Save the draft');
+  const original = await json<Packet>(await request.get(`/api/packets/${packet.id}`));
+  expect(original.revision).toBe(packet.revision);
+  expect(original.documents).toHaveLength(1);
+  await expect(page.getByLabel('Move page to document')).toBeEnabled();
+  const saved = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith(review));
+  await page.getByTestId('save-review').click();
+  const draft = await (await saved).json() as Packet;
+  expect(draft.revision).toBe(packet.revision + 1);
+  expect(draft.documents.map(doc => doc.pageIds)).toEqual(packet.pages.map(p => [p.id]));
+  for (const [document, name, value] of [[0, 'cartons', '18'], [1, 'dock', alternateDock], [1, 'cartons', '12']] as const) {
+    const row = page.locator(`[data-document="${draft.documents[document].id}"][data-field="${name}"]`);
+    await row.getByTestId('field-edit').click();
+    await row.getByTestId('field-category').selectOption('transcription');
+    await row.getByTestId('field-value').fill(value);
+    await saveCorrection(page, row, packet.id, 'Checked the split document.');
+    await expect(row.getByTestId('field-final')).toHaveText(value);
+  }
+  await page.getByTestId('approve-review').click();
+  await expect(page.getByTestId('export-packet')).toHaveAttribute('href', `/api/packets/${packet.id}/export?revision=${packet.revision + 5}`);
+});
+
+test('Advanced split remains locked after a competing revision is saved', async ({ page, request }) => {
+  const packet = await makePacket(request);
+  await openGuidedReview(page, packet);
+  await menuAction(page, 'classification-advanced');
+  await page.getByLabel('Move page to document').selectOption('new');
+  await json(await request.put(`/api/packets/${packet.id}/review`, { headers, data: {
+    revision: packet.revision, documents: packet.documents, approve: false,
+  } }));
+  await page.getByTestId('approve-review').click();
+  await expect(page.getByRole('alert')).toContainText('Refresh the packet before retrying');
+  await expect(page.getByTestId('save-review')).toBeDisabled();
+  await expect(page.getByLabel('Move page to document')).toBeDisabled();
+  await expect(page.getByTestId('document-pages')).toHaveCount(2);
+});
+
+test('shared Guided field corrections claim each revision and retain the second edit across a claim race', async ({ page, request }) => {
+  const operations = '/api/operations-platform';
+  const admin = process.env.PAPRIKA_SHIPMENT_TEST_ADMIN;
+  if (admin) {
+    const signIn = async (client: APIRequestContext, token: string) => json(await client.post(`${operations}/session`, {
+      headers: { ...headers, Authorization: `Bearer ${token}` }, data: {},
+    }));
+    await signIn(request, admin);
+    await signIn(page.request, process.env.PAPRIKA_SHIPMENT_TEST_REVIEWER!);
+  } else {
+    // Local CI uses the shared UI with local identity. Both clients still race
+    // real task revisions, and all corrections go through the API.
+    await page.route(`**${operations}/session`, async route => {
+      const response = await route.fetch();
+      const session = await response.json();
+      expect(session.mode).toBe('local');
+      await route.fulfill({ response, json: { ...session, mode: 'shared' } });
+    });
+  }
+  const packet = await makePacket(request, false, !!admin);
+  await openGuidedReview(page, packet);
+  const corrections: number[] = [];
+  page.on('request', r => {
+    if (r.url().endsWith(`/api/extraction/${packet.id}/corrections`)) corrections.push(r.postDataJSON().revision);
+  });
+  const dock = field(page, 'dock');
+  await dock.getByTestId('field-edit').click();
+  await dock.getByTestId('field-category').selectOption('transcription');
+  await dock.getByTestId('field-value').fill(alternateDock);
+  await saveCorrection(page, dock, packet.id, notes.dock);
+  await expect(dock.getByTestId('field-final')).toHaveText(alternateDock);
+  const tasks = async () => json<ReviewTask[]>(await request.get(`${operations}/tasks?packetId=${packet.id}`));
+  const expectClaimedAndSaved = async (revision: number) => {
+    const task = (await tasks()).find(t => t.packetRevision === revision)!;
+    expect(task.state).toBe('completed');
+    expect(task.history.slice(-2).map(event => event.action)).toEqual(['claim', 'review saved']);
+    expect(task.history.at(-2)?.actor).toBe(task.history.at(-1)?.actor);
+  };
+  await expectClaimedAndSaved(packet.revision);
+
+  const cartons = field(page, 'cartons');
+  await cartons.getByTestId('field-edit').click();
+  await cartons.getByTestId('field-category').selectOption('transcription');
+  await cartons.getByTestId('field-value').fill('18');
+  await cartons.getByTestId('field-note').fill(notes.cartons);
+  await page.route(`**${operations}/tasks/*/claim`, async route => {
+    await json(await request.post(route.request().url(), { headers, data: route.request().postDataJSON() }));
+    await route.continue();
+  }, { times: 1 });
+  await cartons.getByTestId('field-save').click();
+  await expect(page.getByTestId('packet-fields').getByRole('alert')).toContainText('Your edits are still here');
+  await expect(cartons.getByTestId('field-save')).toBeDisabled();
+  expect(corrections).toEqual([packet.revision]);
+  const competing = (await tasks()).find(t => t.packetRevision === packet.revision + 1)!;
+  expect(competing.state).toBe('claimed');
+  if (admin) {
+    await page.getByRole('button', { name: 'Refresh review access' }).click();
+    await expect(page.getByText(/Claimed by admin/)).toBeVisible();
+    await expect(cartons.getByTestId('field-save')).toBeDisabled();
+  }
+  await json(await request.post(`${operations}/tasks/${competing.id}/release`, { headers, data: { revision: competing.revision } }));
+  await page.getByRole('button', { name: 'Refresh review access' }).click();
+  await expect(cartons.getByTestId('field-save')).toBeEnabled();
+  await expect(cartons.getByTestId('field-value')).toHaveValue('18');
+  await expect(cartons.getByTestId('field-note')).toHaveValue(notes.cartons);
+  await cartons.getByTestId('field-save').click();
+  await expect(cartons.getByTestId('field-final')).toHaveText('18');
+  expect(corrections).toEqual([packet.revision, packet.revision + 1]);
+  await expectClaimedAndSaved(packet.revision + 1);
+  await page.getByTestId('finish-classification-review').click();
+  await page.getByTestId('guided-approve').click();
+  await expect(page.getByTestId('guided-export')).toHaveAttribute('href', `/api/packets/${packet.id}/export?revision=${packet.revision + 3}`);
+});
 
 function reference(page: SourcePage, text: string) {
   const offset = page.text.indexOf(text);

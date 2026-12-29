@@ -153,6 +153,8 @@ export class AppComponent {
   guidedReferenceReview = computed(() => !this.classificationAdvanced() && (
     this.shipmentRequired() || !!this.referencePolicy() || !!this.packet()?.workflow?.capabilities?.clarifications
   ));
+  guidedClaimRequired = computed(() => this.guidedReferenceReview() ||
+    (!this.classificationAdvanced() && !this.reviewLink && !!this.packet()?.workflow?.capabilities?.extraction));
   referenceAction = signal("");
   referenceRequiredForRelease = computed(() => this.referencePolicy()?.["requireVerified"] === true);
   selectedReference = computed(() => {
@@ -173,7 +175,19 @@ export class AppComponent {
   });
   referencesNeedReview = computed(() => this.referenceRequiredForRelease() && (!this.references.verdict()?.allVerified
     || this.documents().some(d => this.references.result(this.packet()!, d)?.status !== "verified")));
-  releaseBlocked = computed(() => !!this.referencePolicy() && (!this.references.verdict()?.canRelease || this.stale()));
+  releaseBlocked = computed(() => this.stale() || (!!this.referencePolicy() && this.references.verdict()?.canRelease !== true));
+  downloadsReady = computed(() => this.packet()?.status === "approved" && !this.reviewEditing() && !this.releaseBlocked());
+  releaseMessage = computed(() => {
+    if (this.stale()) return "Refresh the packet to confirm the current revision before downloading.";
+    if (this.references.reading()) return "Checking verification for the approved revision…";
+    if (this.references.readError()) return this.references.readError();
+    switch (this.references.verdict()?.releaseBlocker) {
+      case "extraction": return "Review the required extracted fields before export or delivery.";
+      case "clarification": return "Resolve the clarification before export or delivery.";
+      case "references": return "Export and delivery require verified references for every document in this revision.";
+      default: return "Could not confirm release for this revision. Refresh the packet before downloading.";
+    }
+  });
   missingShipments = computed(() => this.shipmentRequired() ? this.documents().filter(d => d.type !== "unknown" && !d.businessReference.trim()) : []);
   reviewTypes = computed(() => {
     const types = this.packet()?.workflow?.types;
@@ -287,7 +301,7 @@ export class AppComponent {
   private reviewAvailable = computed(() =>
     !!this.packet() && ["review", "approved"].includes(this.packet()!.status) &&
     !this.packetBusy() && !this.linkBlocked() && !this.stale() &&
-    !(this.guidedReferenceReview() && this.references.accessMessage()),
+    !(this.guidedClaimRequired() && this.references.accessMessage()),
   );
   editable = computed(() => this.reviewAvailable() && !this.fieldEditing() && !this.clarifying());
   canClarify = computed(() => this.reviewAvailable() && !this.fieldEditing() && !this.dirty());
@@ -660,7 +674,16 @@ export class AppComponent {
     try {
       await this.persistReview(packet, approve, clarification);
     } catch (e) {
-      if (this.packet() === packet) this.reviewFailure(e, "Could not save. Your edits are preserved.");
+      if (this.packet() !== packet) return;
+      if (approve && e instanceof HttpErrorResponse && e.status === 409
+          && e.error?.reason === "extractionIncomplete" && e.error?.revision === packet.revision) {
+        this.notice.set("");
+        this.fail(e, this.dirty()
+          ? "Approval not saved. Save the draft, then correct the extracted fields before approving."
+          : "Correct the extracted fields before approving.");
+        return;
+      }
+      this.reviewFailure(e, "Could not save. Your edits are preserved.");
     } finally {
       this.packetBusy.set(false);
     }
@@ -678,7 +701,7 @@ export class AppComponent {
     }
     const review = { revision: packet.revision, documents: this.documents(), approve, clarification };
     const put = () => firstValueFrom(this.http.put<Packet>("/api/packets/" + encodeURIComponent(packet.id) + "/review", review, { headers: this.headers }));
-    const saved = this.guidedReferenceReview()
+    const saved = this.guidedClaimRequired()
       ? await this.references.withClaim(packet, () => this.packet() === packet && this.documents() === review.documents, put)
       : await put();
     if (this.packet() !== packet || saved.id !== packet.id || saved.revision !== packet.revision + 1)
@@ -815,7 +838,8 @@ export class AppComponent {
     await this.save(false);
   }
   refreshReviewAccess() {
-    if (this.busy() || this.stale()) return;
+    // Refresh only access and reference checks, not the packet or field draft.
+    if (this.packetBusy() || this.stale()) return;
     this.error.set("");
     this.references.load(this.packet());
   }

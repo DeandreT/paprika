@@ -246,6 +246,9 @@
         <option value="">Keep parent workflow snapshot</option>
         @for (workflow of workflows.published(); track refKey(workflow)) { <option [value]="refKey(workflow)">{{ workflow.name }} · v{{ workflow.version }}</option> }
       </select></label>
+      @if (p.testRun) {
+        <p class="small">Keep the snapshot for another test preview. Choosing a published workflow creates a non-test run that can be delivered after release checks. Training still treats it as synthetic.</p>
+      }
       <button
         mat-stroked-button
         data-testid="reprocess-packet"
@@ -400,7 +403,7 @@
         >
       </div>
       <div class="document-download">
-        @if (p.status === 'approved' && !reviewEditing()) {
+        @if (downloadsReady()) {
         <a
           mat-button
           data-testid="document-download"
@@ -414,7 +417,7 @@
           disabled
           data-testid="document-download"
           [attr.aria-label]="'Download PDF for document ' + (index + 1) + ', ' + label(doc.type)"
-          title="Save and approve this packet to download"
+          [title]="p.status === 'approved' && releaseBlocked() ? releaseMessage() : 'Save and approve this packet to download'"
         >
           ↓ Download PDF
         </button>
@@ -516,6 +519,14 @@
       </details>
       }
     </section>
+    @if (p.status === 'approved' && !reviewEditing() && releaseBlocked()) {
+      <div role="status" data-testid="release-blocked">
+        <p class="warning">{{ releaseMessage() }}</p>
+        @if (!stale() && !references.reading()) {
+          <button mat-button (click)="references.refreshResults(p)" [disabled]="busy()">Refresh release checks</button>
+        }
+      </div>
+    }
     <div class="review-footer">
       <div>
         <strong
@@ -547,7 +558,7 @@
           Approve packet
         </button>
         }
-        @if (p.status === "approved" && !reviewEditing()) {
+        @if (downloadsReady()) {
         <a mat-stroked-button [href]="exportUrl()" data-testid="export-packet"
           >↓ Export ZIP</a
         >
@@ -555,7 +566,7 @@
         <button
           mat-stroked-button
           disabled
-          title="Save and approve this packet to export"
+          [title]="p.status === 'approved' && releaseBlocked() ? releaseMessage() : 'Save and approve this packet to export'"
           data-testid="export-packet"
         >
           ↓ Export ZIP

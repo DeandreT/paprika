@@ -72,6 +72,10 @@ test('reviewer publishes a type and release, previews a workflow draft and selec
   const completed = await (await request.get(`/api/packets/${preview.id}`)).json();
   expect(completed.documents.map((document: any) => document.pageIds.length)).toEqual([1, 1]);
   expect(completed.pages.map((p: any) => p.predictedType)).toEqual([typeId, typeId]);
+  await menuAction(page, 'classification-advanced');
+  await expect(page.getByTestId('reprocess-workflow')).toHaveValue('');
+  await expect(page.locator('.lifecycle-actions')).toContainText('Choosing a published workflow creates a non-test run');
+  await expect(page.locator('.lifecycle-actions')).toContainText('Training still treats it as synthetic');
 
   await page.reload();
   await menuAction(page, 'workflow-manager-toggle');

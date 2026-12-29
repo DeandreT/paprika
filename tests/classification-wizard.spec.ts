@@ -124,7 +124,9 @@ test('guided upload retries keep one submission and rejected approval stays on t
   expect(new Set(keys).size).toBe(1);
   await page.getByLabel('Business reference', { exact: true }).fill('KEEP-THIS-EDIT');
   await page.getByTestId('finish-classification-review').click();
-  await page.route(`**/api/packets/${id}/review`, route => route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'Required extraction is incomplete.' }) }));
+  await page.route(`**/api/packets/${id}/review`, route => route.fulfill({ status: 409, json: {
+    error: 'Required extraction is incomplete.', reason: 'extractionIncomplete', revision: route.request().postDataJSON().revision,
+  } }));
   await page.getByTestId('guided-approve').click();
   await expect(page.getByRole('alert')).toContainText('Required extraction is incomplete');
   await expect(page.getByTestId('classification-step')).toContainText('Approve');
