@@ -51,7 +51,13 @@ public sealed record TrainingEvaluation(
     double? ErrorUpperBound,
     double Threshold,
     string Method = "deterministic held-out split; Wilson 95% error upper bound"
-);
+)
+{
+    // Only classifiers trained with unknown can predict it above the minimum threshold.
+    // Omit the marker elsewhere, including when reserializing historical artifacts.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RoutableOnly { get; init; }
+}
 
 public sealed record TrainingArtifact(
     string Algorithm,
@@ -162,7 +168,10 @@ public static partial class TrainingClassifier
                 vocabulary.Add(token);
             }
         }
-        var evaluation = new TrainingEvaluation("not evaluated", 0, 0, null, null, threshold);
+        var evaluation = new TrainingEvaluation("not evaluated", 0, 0, null, null, threshold)
+        {
+            RoutableOnly = labels.Contains("unknown"),
+        };
         if (reviewedTeacherExamples.Count > 0)
             evaluation = evaluation with
             {
@@ -183,7 +192,7 @@ public static partial class TrainingClassifier
         );
         var evaluated = heldout
             .Select(e => (Example: e, Prediction: Predict(artifact, e.Text)))
-            .Where(x => x.Prediction.Score >= threshold)
+            .Where(x => Routable(x.Prediction.Label, x.Prediction.Score, threshold))
             .ToArray();
         if (evaluated.Length == 0)
             return artifact;
@@ -199,6 +208,42 @@ public static partial class TrainingClassifier
                 ErrorUpperBound = ErrorUpperBound(evaluated.Length - correct, evaluated.Length),
             },
         };
+    }
+
+    internal static bool Routable(string label, double score, double threshold) =>
+        !string.IsNullOrWhiteSpace(label)
+        && label != "unknown"
+        && threshold is >= .5 and <= 1
+        && score >= threshold
+        && score <= 1;
+
+    internal const string RetrainMessage =
+        "Retrain this model to exclude unknown predictions from the automation sample, then approve and publish the new model.";
+
+    internal static bool NeedsReevaluation(TrainingArtifact model) =>
+        model.Labels.Contains("unknown") && model.Evaluation?.RoutableOnly != true;
+
+    internal static void RequireRouteEvaluation(TrainingArtifact model, bool published = false)
+    {
+        if (!published && NeedsReevaluation(model))
+            throw new WorkflowException(400, RetrainMessage);
+        var evaluation = model.Evaluation;
+        if (
+            evaluation
+                is not {
+                    Status: "held-out",
+                    Examples: > 0,
+                    Correct: >= 0,
+                    Threshold: >= .5 and <= 1,
+                    Accuracy: >= 0 and <= 1,
+                    ErrorUpperBound: > 0 and <= 1
+                }
+            || evaluation.Correct > evaluation.Examples
+        )
+            throw new WorkflowException(
+                400,
+                "A held-out evaluation with routable predictions is required."
+            );
     }
 
     private static string DatasetHash(TrainingSplitExample[] split)

@@ -39,6 +39,13 @@ public static class PlatformPolicies
         SqliteConnection c,
         SqliteTransaction tx,
         WorkflowCapabilities? capabilities
+    ) => Freeze(c, tx, capabilities, publishedIntake: false);
+
+    internal static WorkflowCapabilities? Freeze(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        WorkflowCapabilities? capabilities,
+        bool publishedIntake
     )
     {
         if (capabilities is null)
@@ -93,7 +100,10 @@ public static class PlatformPolicies
                     ? RecognitionPlatform.Freeze(c, tx, recognition)
                     : null,
             };
-            QualityValidation.Validate(frozen.Quality, frozen.Training);
+            if (publishedIntake)
+                QualityValidation.ValidateForProcessing(frozen.Quality, frozen.Training);
+            else
+                QualityValidation.Validate(frozen.Quality, frozen.Training);
             return frozen;
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == 1)

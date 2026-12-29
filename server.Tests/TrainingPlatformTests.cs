@@ -8,6 +8,58 @@ namespace paprika.Tests;
 public sealed class TrainingPlatformTests
 {
     [Fact]
+    public void HighConfidenceUnknownOnlyHoldoutCannotBeApproved()
+    {
+        using var db = new QualityDatabase();
+        var examples = QualityDatabase.UnknownAndInvoices(4);
+        db.Training.Import(examples);
+        var model = db.Training.Train(new("Manual-only predictions"));
+        var heldOut = TrainingClassifier
+            .SplitExamples(examples, [])
+            .Where(row => row.Split == "held-out")
+            .ToArray();
+        Assert.Equal(50, heldOut.Length);
+        Assert.All(heldOut, row =>
+        {
+            var prediction = TrainingClassifier.Predict(model.Artifact, row.Example.Text);
+            Assert.Equal("unknown", prediction.Label);
+            Assert.True(prediction.Score >= .95);
+        });
+        var evaluation = model.Artifact.Evaluation;
+        Assert.Equal("not evaluated", evaluation.Status);
+        Assert.Equal(0, evaluation.Examples);
+        Assert.Equal(0, evaluation.Correct);
+        Assert.Null(evaluation.Accuracy);
+        Assert.Null(evaluation.ErrorUpperBound);
+        Assert.Throws<WorkflowException>(() =>
+            db.Training.Approve(model.Id, model.Hash, "reviewer")
+        );
+    }
+
+    [Fact]
+    public void KnownPredictionsOnUnknownTruthCountAsRoutingErrors()
+    {
+        var examples = QualityDatabase
+            .UnknownAndInvoices(250)
+            .Where(e => e.Label == "invoice")
+            .Concat(
+                Enumerable
+                    .Range(0, 5)
+                    .Select(i => new TrainingExample(
+                        $"other-{i}",
+                        $"invoice payment amount account due invoice payment other{i}",
+                        "unknown"
+                    ))
+            )
+            .ToArray();
+        var evaluation = TrainingClassifier.Fit(examples, .95).Evaluation;
+        Assert.Equal(51, evaluation.Examples);
+        Assert.Equal(50, evaluation.Correct);
+        Assert.Equal(50d / 51, evaluation.Accuracy);
+        Assert.Equal(TrainingClassifier.ErrorUpperBound(1, 51), evaluation.ErrorUpperBound);
+    }
+
+    [Fact]
     public void TinyDatasetTrainsButNeverClaimsEvaluation()
     {
         var model = TrainingClassifier.Fit(
@@ -157,6 +209,27 @@ internal sealed class QualityDatabase : IDisposable
                         "isolated test fixture"
                     ),
                 }
+            )
+            .ToArray();
+
+    public static TrainingExample[] UnknownAndInvoices(int invoices) =>
+        Enumerable
+            .Range(0, 250)
+            .Select(i => new TrainingExample(
+                $"note-{i}",
+                $"general message greeting general message note{i}",
+                "unknown",
+                false
+            ))
+            .Concat(
+                Enumerable
+                    .Range(0, invoices)
+                    .Select(i => new TrainingExample(
+                        $"invoice-{i}",
+                        $"invoice payment amount account due invoice payment bill{i}",
+                        "invoice",
+                        false
+                    ))
             )
             .ToArray();
 

@@ -427,8 +427,12 @@ public static class ExtractionPlatform
                             ).Fields.GetValueOrDefault(f.Name)
                         );
                     var evidence = new List<ExtractionEvidence>();
+                    // Keep the original page offsets. Only literal labels are line-bound;
+                    // explicit patterns control their own boundaries and captures.
                     var pattern = f.Pattern
-                        ?? Regex.Escape(f.Label!) + @"\s*[:=]\s*(?<value>[^\r\n]+)";
+                        ?? @"(?<!\w)"
+                            + Regex.Escape(f.Label!)
+                            + @"[\p{Zs}\t]*[:=][\p{Zs}\t]*(?<value>\S[^\r\n\v\f\u0085\u2028\u2029]*)";
                     var regex = new Regex(
                         pattern,
                         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,

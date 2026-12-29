@@ -8,6 +8,277 @@ namespace paprika.Tests;
 public sealed class QualityPlatformTests
 {
     [Fact]
+    public void LegacyUnknownEvaluationRequiresRetrainingButRemainsUsableForManualReview()
+    {
+        using var db = new QualityDatabase();
+        db.Training.Import(QualityDatabase.UnknownAndInvoices(250));
+        var model = db.Training.Train(new("Invoice routing"));
+        var evaluation = model.Artifact.Evaluation;
+        Assert.True(evaluation.RoutableOnly);
+        Assert.Equal(50, evaluation.Examples);
+        Assert.Equal(50, evaluation.Correct);
+        Assert.Equal(TrainingClassifier.ErrorUpperBound(0, 50), evaluation.ErrorUpperBound);
+        // Old fits counted all 100 predictions, including the 50 manual-only ones.
+        var historical = model.Artifact with
+        {
+            Evaluation = evaluation with
+            {
+                RoutableOnly = false,
+                Examples = 100,
+                Correct = 100,
+                ErrorUpperBound = TrainingClassifier.ErrorUpperBound(0, 100),
+            },
+        };
+        var payload = JsonSerializer.Serialize(historical, Contract.Json);
+        Assert.DoesNotContain("routableOnly", payload);
+        var legacy = new TrainingModelRef(
+            "legacy",
+            TrainingClassifier.Hash(payload),
+            payload,
+            true
+        );
+        Assert.Equal(
+            payload,
+            JsonSerializer.Serialize(TrainingStore.Resolve(legacy), Contract.Json)
+        );
+        var policy = new QualityPolicy(Mode: "selective", AutoApprove: true);
+        Assert.Contains(
+            "Retrain",
+            Assert
+                .Throws<WorkflowException>(() => QualityValidation.Validate(policy, legacy))
+                .Message
+        );
+        QualityValidation.Validate(new(), legacy);
+        var packet = db.Packet(policy, legacy);
+        db.Training.Apply(packet);
+        packet.Documents = WorkflowAssembly.Assemble(packet);
+        var routed = db.Quality.Route(packet);
+        Assert.False(routed.AutoApprove);
+        Assert.Contains(routed.Items, item => item.Reason.Contains("Retrain"));
+
+        db.Training.Approve(model.Id, model.Hash, "reviewer");
+        var current = db.Training.Freeze(new(model.Id));
+        Assert.NotEqual(legacy.Hash, current.Hash);
+        QualityValidation.Validate(policy, current);
+        Assert.Throws<WorkflowException>(() =>
+            QualityValidation.Validate(policy with { MinimumHeldOut = 51 }, current)
+        );
+        Assert.Throws<WorkflowException>(() =>
+            QualityValidation.Validate(policy with { MaximumErrorUpperBound = .05 }, current)
+        );
+        var updated = db.Packet(policy, current);
+        db.Training.Apply(updated);
+        updated.Documents = WorkflowAssembly.Assemble(updated);
+        Assert.True(db.Quality.Route(updated).AutoApprove);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PublishedUnknownOnlyHoldoutRoutesManuallyUntilReplacementIsPublished(bool clone)
+    {
+        using var db = new QualityDatabase();
+        db.Training.Import(QualityDatabase.UnknownAndInvoices(4));
+        var model = db.Training.Train(new("Original classifier"));
+        // Restore the historical all-unknown evaluation and matching approved catalog payload.
+        var historical = model.Artifact with
+        {
+            Evaluation = new("held-out", 50, 50, 1, TrainingClassifier.ErrorUpperBound(0, 50), .95),
+        };
+        var payload = JsonSerializer.Serialize(historical, Contract.Json);
+        var retained = model with
+        {
+            Artifact = historical,
+            Hash = TrainingClassifier.Hash(payload),
+            Approved = true,
+            ApprovedBy = "reviewer",
+        };
+        var legacy = new TrainingModelRef(retained.Id, retained.Hash, payload, true);
+        var policy = new QualityPolicy(Mode: "selective", AutoApprove: true);
+        var capabilities = new WorkflowCapabilities(Quality: policy, Training: legacy);
+        var baseline = db.Store.Accept(db.Packet(), null, new()).Packet!.EffectiveWorkflow;
+        var expected = WorkflowRegistry.WithHash(
+            baseline with
+            {
+                DefaultSplit = new("separate"),
+                Capabilities = capabilities,
+            }
+        );
+        var original = db
+            .Store.Workflows.Catalog()
+            .Entries.Single(e =>
+                e.Kind == "workflow" && e.Id == baseline.Id && e.Version == baseline.Version
+            );
+        original = original with
+        {
+            Workflow = original.Workflow! with
+            {
+                DefaultSplit = expected.DefaultSplit,
+                Capabilities = capabilities,
+            },
+        };
+        using (var c = db.Store.Open())
+        using (var q = c.CreateCommand())
+        {
+            q.CommandText = "UPDATE training_models SET json=$model WHERE id=$id";
+            q.Parameters.AddWithValue("$model", JsonSerializer.Serialize(retained, Contract.Json));
+            q.Parameters.AddWithValue("$id", retained.Id);
+            Assert.Equal(1, q.ExecuteNonQuery());
+            q.CommandText =
+                "UPDATE workflow_catalog SET json=$entry WHERE kind='workflow' AND id=$workflow AND version=1";
+            q.Parameters.AddWithValue("$entry", JsonSerializer.Serialize(original, Contract.Json));
+            q.Parameters.AddWithValue("$workflow", original.Id);
+            Assert.Equal(1, q.ExecuteNonQuery());
+            // A draft saved before upgrade must still pass today's checks to publish.
+            q.CommandText =
+                "INSERT INTO workflow_catalog(kind,id,version,revision,json) VALUES('workflow','old-draft',1,1,$draft)";
+            q.Parameters.AddWithValue(
+                "$draft",
+                JsonSerializer.Serialize(
+                    original with
+                    {
+                        Id = "old-draft",
+                        Status = "draft",
+                    },
+                    Contract.Json
+                )
+            );
+            Assert.Equal(1, q.ExecuteNonQuery());
+        }
+
+        var store = new Store(db.Store.Configuration);
+        var training = new TrainingStore(store);
+        var quality = new QualityStore(store, training);
+        var registry = store.Workflows;
+        Assert.Contains(
+            "Retrain",
+            Assert
+                .Throws<WorkflowException>(() => registry.Publish("workflow", "old-draft", 1, 1))
+                .Message
+        );
+        Assert.Throws<WorkflowException>(() =>
+            QualityValidation.ValidateForProcessing(
+                policy with
+                {
+                    RequireIndependentReviewer = false,
+                },
+                legacy
+            )
+        );
+        Assert.Throws<WorkflowException>(() =>
+            QualityValidation.ValidateForProcessing(
+                policy with
+                {
+                    SyntheticEvaluation = true,
+                },
+                legacy
+            )
+        );
+        Assert.Equal(legacy, training.Freeze(legacy));
+        Assert.Throws<WorkflowException>(() =>
+            training.Approve(retained.Id, retained.Hash, "reviewer")
+        );
+        Packet Accept(WorkflowSelection selection)
+        {
+            var result = store.Accept(db.Packet(), null, selection);
+            Assert.Equal(200, result.Code);
+            var packet = store.Get(result.Packet!.Id)!;
+            training.Apply(packet);
+            packet.Documents = WorkflowAssembly.Assemble(packet);
+            return packet;
+        }
+        var explicitSelection = new WorkflowSelection(original.Id, original.Version);
+        foreach (var selection in new WorkflowSelection[] { new(), explicitSelection })
+        {
+            var packet = Accept(selection);
+            Assert.Equal(expected.Hash, packet.EffectiveWorkflow.Hash);
+            Assert.Equal(capabilities, packet.EffectiveWorkflow.Capabilities);
+            Assert.Equal("invoice", Assert.Single(packet.Pages).PredictedType);
+            var decision = quality.Route(packet);
+            Assert.False(decision.AutoApprove);
+            Assert.Contains(decision.Items, item => item.Reason.Contains("Retrain"));
+        }
+
+        var draft = clone
+            ? registry.Clone("workflow", original.Id, 1, original.Revision, "Replacement")
+            : registry.NewVersion("workflow", original.Id, 1, original.Revision);
+        Assert.Equal("draft", draft.Status);
+        Assert.Equal(
+            capabilities with
+            {
+                Quality = policy with { AutoApprove = false },
+            },
+            draft.Workflow!.Capabilities
+        );
+        CatalogEntry Enable(TrainingModelRef reference) =>
+            registry.Edit(
+                "workflow",
+                draft.Id,
+                draft.Version,
+                draft with
+                {
+                    Workflow = draft.Workflow! with
+                    {
+                        Capabilities = capabilities with { Training = reference },
+                    },
+                }
+            );
+        Assert.Contains("Retrain", Assert.Throws<WorkflowException>(() => Enable(legacy)).Message);
+        training.Import(QualityDatabase.UnknownAndInvoices(250));
+        var replacement = training.Train(new("Replacement classifier"));
+        Assert.Throws<WorkflowException>(() => Enable(new(replacement.Id)));
+        training.Approve(replacement.Id, replacement.Hash, "reviewer");
+        var edited = Enable(new(replacement.Id));
+        var published = registry.Publish("workflow", edited.Id, edited.Version, edited.Revision);
+        Assert.Equal(expected.Hash, Accept(new()).EffectiveWorkflow.Hash);
+        registry.SetDefault(new(published.Id, published.Version));
+        var updated = Accept(new());
+        Assert.Equal(replacement.Hash, updated.EffectiveWorkflow.Capabilities!.Training!.Hash);
+        Assert.True(quality.Route(updated).AutoApprove);
+        var old = Accept(explicitSelection);
+        Assert.Equal(expected.Hash, old.EffectiveWorkflow.Hash);
+        Assert.False(quality.Route(old).AutoApprove);
+        Assert.Equal(legacy, training.Freeze(legacy));
+    }
+
+    [Fact]
+    public void RoutingRequiresFiniteQualifiedScoresAndPositiveEvaluationEvidence()
+    {
+        Assert.True(TrainingClassifier.Routable("invoice", .95, .95));
+        Assert.False(TrainingClassifier.Routable("invoice", .94, .95));
+        Assert.False(TrainingClassifier.Routable("unknown", 1, .95));
+        Assert.False(TrainingClassifier.Routable("invoice", double.PositiveInfinity, .95));
+        Assert.False(TrainingClassifier.Routable("invoice", double.NaN, .95));
+        Assert.False(TrainingClassifier.Routable("invoice", .95, double.NegativeInfinity));
+        using var db = new QualityDatabase();
+        var frozen = db.Train();
+        Assert.DoesNotContain("routableOnly", frozen.Payload!);
+        var model = TrainingStore.Resolve(frozen);
+        var evaluation = model.Evaluation;
+        foreach (
+            var invalid in new[]
+            {
+                evaluation with
+                {
+                    Examples = 0,
+                    Correct = 0,
+                },
+                evaluation with
+                {
+                    ErrorUpperBound = double.NaN,
+                },
+                evaluation with
+                {
+                    Threshold = double.PositiveInfinity,
+                },
+            }
+        )
+            Assert.Throws<WorkflowException>(() =>
+                TrainingClassifier.RequireRouteEvaluation(model with { Evaluation = invalid })
+            );
+    }
+
+    [Fact]
     public void LegacyDefaultAndRawHeuristicScoresNeverAutoapprove()
     {
         using var db = new QualityDatabase();

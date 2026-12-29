@@ -50,8 +50,10 @@ public sealed class QualityStore
                 DateTimeOffset.UtcNow
             );
         var reference = packet.EffectiveWorkflow.Capabilities?.Training;
-        Validate(policy, reference);
+        var model = QualityValidation.ValidateForProcessing(policy, reference);
         var items = new List<QualityItem>();
+        if (policy.AutoApprove && model is not null && TrainingClassifier.NeedsReevaluation(model))
+            items.Add(new("packet", packet.Id, TrainingClassifier.RetrainMessage));
         if (policy.Mode == "manual")
             items.Add(new("packet", packet.Id, "Manual approval required by policy."));
         bool trained = reference is not null;
@@ -59,9 +61,11 @@ public sealed class QualityStore
         {
             if (
                 !trained
-                || page.PredictedType == "unknown"
-                || page.Confidence < policy.Threshold
-                || !double.IsFinite(page.Confidence)
+                || !TrainingClassifier.Routable(
+                    page.PredictedType,
+                    page.Confidence,
+                    policy.Threshold
+                )
             )
                 items.Add(
                     new(
@@ -121,7 +125,7 @@ public sealed class QualityStore
                     "Synthetic/test evaluation cannot operationally autoapprove."
                 )
             );
-        if (reference is not null && TrainingStore.Resolve(reference).Synthetic)
+        if (model?.Synthetic == true)
             items.Add(
                 new("packet", packet.Id, "Synthetic training cannot operationally autoapprove.")
             );
