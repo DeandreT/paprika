@@ -36,12 +36,30 @@ OCR and classification support review. A recognized shipment number is a candida
 
 ## Run the real OCR tests
 
-The test suite keeps ordinary admission and default-Simulation tests runnable without a Tesseract install. To enable the real-engine cases, point these test-only variables at the runtime and its English data, then run the focused tests:
+Ordinary tests need no OCR installation. To exercise the real engine, use the .NET 10 SDK and Python 3 from the repository root. Set both test-only variables to match your installation, using the exact version without a leading `v`:
 
 ```powershell
 $env:PAPRIKA_TEST_TESSERACT_DIRECTORY = 'C:\tools\Tesseract-OCR'
 $env:PAPRIKA_TEST_TESSERACT_VERSION = '5.4.0.20240606'
-dotnet test server.Tests/paprika.Tests.csproj --filter FullyQualifiedName~TesseractWorkflowTests
+python scripts/check-tesseract.py
 ```
 
-The test directory contains `tesseract.exe` (Windows) or `tesseract` (Linux) and `tessdata/eng.traineddata`. The tests use synthetic documents and reject outbound HTTP.
+On Ubuntu 24.04, install `tesseract-ocr` and `tesseract-ocr-eng`. Put the executable and English data under one temporary directory for the tests:
+
+```sh
+(
+  set -e
+  runtime=$(mktemp -d)
+  trap 'rm -rf "$runtime"' EXIT
+  mkdir "$runtime/tessdata"
+  cp /usr/bin/tesseract "$runtime/"
+  cp /usr/share/tesseract-ocr/5/tessdata/eng.traineddata "$runtime/tessdata/"
+  export PAPRIKA_TEST_TESSERACT_DIRECTORY="$runtime"
+  export PAPRIKA_TEST_TESSERACT_VERSION=$("$runtime/tesseract" --version | sed -n '1s/^tesseract v\?//p')
+  python3 scripts/check-tesseract.py
+)
+```
+
+The script runs `TesseractWorkflowTests` and `TesseractCanRunOfflineOrFeedOnlyTextToExplicitClaudeClassifier`. It fails on incomplete configuration or a missing or skipped real-engine case. The documents are synthetic and the classifier uses a test transport. No server or credentials are needed.
+
+In GitHub Actions, select **Offline regression → Run workflow** and check **Also run the real English OCR tests** to run the same check on Ubuntu.

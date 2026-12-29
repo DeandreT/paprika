@@ -22,9 +22,19 @@ internal static class EventStore
 {
     // Store.Save also has an autocommit path. Capture transitions in the packet write itself,
     // not in an observer that could miss a commit or announce a rolled-back revision.
-    internal static void Initialize(SqliteConnection db)
+    internal static void Initialize(SqliteConnection db, bool processorEnabled)
     {
+        using var tx = db.BeginTransaction();
         using var q = db.CreateCommand();
+        q.Transaction = tx;
+        // Installed triggers still run on human edits while the processor API is disabled.
+        if (!processorEnabled)
+        {
+            q.CommandText =
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='processor_events'";
+            if (q.ExecuteScalar() is null)
+                return;
+        }
         q.CommandText = """
             CREATE TABLE IF NOT EXISTS processor_events(
                 packet_id TEXT NOT NULL, sequence INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -33,7 +43,13 @@ internal static class EventStore
                 binding TEXT, delivery TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 due INTEGER, lease TEXT, PRIMARY KEY(packet_id,sequence));
             CREATE INDEX IF NOT EXISTS processor_events_due ON processor_events(due) WHERE due IS NOT NULL;
-            CREATE TRIGGER IF NOT EXISTS processor_transition AFTER UPDATE OF json ON packets
+            """;
+        q.ExecuteNonQuery();
+
+        // SQLite stores the trigger without its final semicolon. Replace older definitions
+        // under the same write lock, leaving event history and outstanding deliveries intact.
+        const string trigger = """
+            CREATE TRIGGER processor_transition AFTER UPDATE OF json ON packets
             WHEN EXISTS (SELECT 1 FROM processor_events WHERE packet_id=NEW.id)
               AND (NEW.json->>'$.revision' IS NOT OLD.json->>'$.revision'
                 OR NEW.json->>'$.status' IS NOT OLD.json->>'$.status'
@@ -44,10 +60,10 @@ internal static class EventStore
                 SELECT NEW.id,sequence+1,NEW.json->>'$.revision',
                     CASE NEW.json->>'$.status'
                         WHEN 'review' THEN CASE
-                            WHEN NEW.json->>'$.clarification' IS NOT NULL
-                                AND NEW.json->>'$.clarification.resolution' IS NULL THEN 'held'
-                            WHEN OLD.json->>'$.clarification' IS NOT NULL
-                                AND OLD.json->>'$.clarification.resolution' IS NULL THEN 'resolved'
+                            WHEN NEW.json->>'$.clarification.hold.revision' = NEW.json->>'$.revision'
+                                THEN 'held'
+                            WHEN NEW.json->>'$.clarification.resolution.revision' = NEW.json->>'$.revision'
+                                THEN 'resolved'
                             WHEN OLD.json->>'$.status' IN ('review','approved') THEN 'corrected'
                             ELSE 'reviewRequired' END
                         WHEN 'approved' THEN 'approved'
@@ -61,9 +77,16 @@ internal static class EventStore
                     binding, CASE WHEN binding IS NULL THEN 'off' ELSE 'pending' END,
                     CASE WHEN binding IS NOT NULL THEN 0 END
                 FROM processor_events WHERE packet_id=NEW.id ORDER BY sequence DESC LIMIT 1;
-            END;
+            END
             """;
-        q.ExecuteNonQuery();
+        q.CommandText =
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='processor_transition'";
+        if (q.ExecuteScalar() as string != trigger)
+        {
+            q.CommandText = "DROP TRIGGER IF EXISTS processor_transition; " + trigger + ";";
+            q.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     internal static void Accept(

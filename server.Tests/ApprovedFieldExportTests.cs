@@ -115,6 +115,85 @@ public sealed class ApprovedFieldExportTests
         Assert.Equal(Digest(bytes), Assert.Single(ZipReceipts(app.Store, approved)).Sha256);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DownloadLinksCanRequireTheExactApprovedRevision(bool pdf)
+    {
+        await using var app = new ExportFactory();
+        using var client = app.CreateClient();
+        var approved = Approve(app.Store, app.AddPacket());
+        var document = Assert.Single(approved.Documents);
+        var url = pdf
+            ? $"/api/packets/{approved.Id}/documents/{document.Id}/download"
+            : ExportUrl(approved);
+        var original = $"{url}?revision={approved.Revision}";
+        await Download(original, approved.Revision);
+        foreach (var bad in new[] { "", "0", "-1", "abc", "2147483648", "2&revision=2" })
+            await Reject($"{url}?revision={bad}", HttpStatusCode.BadRequest);
+
+        document.BusinessReference = "CORRECTED-ORDER";
+        var edit = app.Store.Review(approved.Id, new(approved.Revision, approved.Documents, false));
+        var draft = Assert.IsType<Packet>(edit.Packet);
+        Assert.Equal("review", draft.Status);
+        await Reject(original, HttpStatusCode.Conflict);
+        await Reject($"{url}?revision={draft.Revision}", HttpStatusCode.Conflict);
+        await Reject(url, HttpStatusCode.Conflict);
+
+        var current = Approve(app.Store, draft);
+        Assert.Equal(document.Id, Assert.Single(current.Documents).Id);
+        await Reject(original, HttpStatusCode.Conflict);
+        await Download($"{url}?revision={current.Revision}", current.Revision);
+        await Reject(original, HttpStatusCode.Conflict);
+        await Download(url, current.Revision);
+
+        async Task Download(string link, int revision)
+        {
+            using var response = await client.GetAsync(link);
+            response.EnsureSuccessStatusCode();
+            var headers = response.Content.Headers;
+            var mediaType = pdf ? "application/pdf" : "application/zip";
+            Assert.Equal(mediaType, headers.ContentType?.MediaType);
+            Assert.Contains($"-r{revision}.", headers.ContentDisposition!.FileName!);
+            Assert.NotEmpty(await response.Content.ReadAsByteArrayAsync());
+        }
+
+        async Task Reject(string link, HttpStatusCode status)
+        {
+            using var response = await client.GetAsync(link);
+            Assert.Equal(status, response.StatusCode);
+            Assert.Null(response.Content.Headers.ContentDisposition);
+            Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        }
+    }
+
+    [Fact]
+    public async Task StalePdfLinkReportsConflictEvenWhenAMergeRemovedTheDocument()
+    {
+        await using var app = new ExportFactory();
+        using var client = app.CreateClient();
+        var approved = Approve(app.Store, app.AddPacket(includeExcludedDocument: true));
+        var merged = approved.Documents[0];
+        var removed = approved.Documents[1];
+        var path = $"/api/packets/{approved.Id}/documents/{removed.Id}/download";
+        var original = $"{path}?revision={approved.Revision}";
+        Assert.NotEmpty(await client.GetByteArrayAsync(original));
+
+        merged.PageIds.AddRange(removed.PageIds);
+        var edit = app.Store.Review(approved.Id, new(approved.Revision, [merged], false));
+        var current = Approve(app.Store, Assert.IsType<Packet>(edit.Packet));
+        Assert.Equal(merged.Id, Assert.Single(current.Documents).Id);
+        using var stale = await client.GetAsync(original);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Null(stale.Content.Headers.ContentDisposition);
+        using var matching = await client.GetAsync($"{path}?revision={current.Revision}");
+        Assert.Equal(HttpStatusCode.NotFound, matching.StatusCode);
+        using var unpinned = await client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.NotFound, unpinned.StatusCode);
+        using var missing = await client.GetAsync(original.Replace(approved.Id, "missing"));
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+    }
+
     [Fact]
     public async Task ApprovalAndReleaseGatesApplyBeforeReturningFieldsEvenWithExistingReceipt()
     {

@@ -63,7 +63,7 @@
       <button mat-button [attr.aria-pressed]="platformTab() === tab.id" (click)="platformTab.set(tab.id)" [disabled]="fieldEditing()">{{ tab.name }}</button>
     }
   </nav>
-  @if (dirty() || packetBusy()) {
+  @if (dirty() || clarifying() || packetBusy()) {
     <p role="status">Save your packet edits and wait for the current operation before using platform actions.</p>
   } @else {
     @switch (platformTab()) {
@@ -101,7 +101,7 @@
     @if (reviewLink === 'invalid') {
       <p role="alert">Invalid review link. Check the packet and revision.</p>
     } @else if (reviewLink) {
-      <app-operations-panel #linkedPanel [link]="reviewLink" [editing]="dirty() || fieldEditing()" [saving]="packetBusy() || !!linkedFields()?.saving()"
+      <app-operations-panel #linkedPanel [link]="reviewLink" [editing]="reviewEditing()" [saving]="packetBusy() || !!linkedFields()?.saving()"
         (selected)="selectLinked($event)" />
     } @else {
     <div class="inbox-intake">
@@ -353,7 +353,8 @@
     </div>
     } @else {
     @if (p.workflow?.capabilities?.clarifications) {
-      <app-clarification-panel [packet]="p" [disabled]="!editable() || dirty() || fieldEditing()"
+      <app-clarification-panel [packet]="p" [disabled]="!canClarify()" [saving]="packetBusy()"
+        [(reason)]="clarificationReason"
         (decide)="save(false, $event)" />
     }
     <div class="review-instruction">
@@ -399,7 +400,7 @@
         >
       </div>
       <div class="document-download">
-        @if (p.status === 'approved' && !dirty() && !fieldEditing()) {
+        @if (p.status === 'approved' && !reviewEditing()) {
         <a
           mat-button
           data-testid="document-download"
@@ -518,7 +519,7 @@
     <div class="review-footer">
       <div>
         <strong
-           >{{ fieldEditing() ? "Editing an extracted field" : dirty() ? "● Unsaved changes" : p.status === "approved" ? "✓
+           >{{ clarifying() ? "Unsaved clarification" : fieldEditing() ? "Editing an extracted field" : dirty() ? "● Unsaved changes" : p.status === "approved" ? "✓
           Approved packet" : "All changes saved" }}</strong
         >
       </div>
@@ -546,7 +547,7 @@
           Approve packet
         </button>
         }
-        @if (p.status === "approved" && !dirty() && !fieldEditing()) {
+        @if (p.status === "approved" && !reviewEditing()) {
         <a mat-stroked-button [href]="exportUrl()" data-testid="export-packet"
           >↓ Export ZIP</a
         >

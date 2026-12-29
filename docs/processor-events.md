@@ -48,9 +48,9 @@ GET /api/processor/v1/submissions/{packetId}/events?after=0&limit=50
 
 Persist `nextAfter` only after consuming the page. Read again immediately if `hasMore`, otherwise poll later with backoff. Empty pages preserve the supplied cursor. Sort by sequence, not timestamps or revision. Delivery status can change without advancing the cursor; reread the page to reconcile it.
 
-- `accepted` commits with the packet. Repeating the original submission does not append another acceptance. Only submissions accepted with this feature record history. There is no retrospective reconstruction.
+- `accepted` commits with the packet. Repeating the original submission does not append another acceptance. Only submissions accepted with this feature record history. There is no retrospective reconstruction. If you disable the processor API, existing submissions still record review edits for replay when you re-enable it. Callback delivery pauses while the API is disabled.
 - `progress` includes processing transitions such as `reading`, `classifying` or `simulating`. Unchanged checkpoints don't add events. A `failed` attempt may be `requeued`.
-- `reviewRequired`, `corrected`, `held` and `resolved` identify review revisions. `reviewUrl` is a [human link](reviewer-links.md) to that revision, never a credential. A correction can invalidate prior approval.
+- `reviewRequired`, `corrected`, `held` and `resolved` identify review revisions. `reviewUrl` is a [human link](reviewer-links.md) to that revision, never a credential. Only the decision revisions emit `held` and `resolved`. Editing pages or references during a hold emits `corrected` and leaves the hold in place. Resolution still requires a separate approval before release. A correction can invalidate prior approval.
 - `approved` or `cancelled` describes that packet revision. Recheck the current submission before acting on any historical notice.
 
 Invalid paging returns 400. Machine authentication, owner and current workflow access are required. Missing authentication returns 401 when enabled. Out-of-scope, unknown, archived and disabled submissions return 404. A live notification lease blocks archive. Archived work is excluded from delivery; authorized permanent purge removes all event and retry rows, even with notifications disabled.

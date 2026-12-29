@@ -11,6 +11,8 @@ In a new workflow draft, select **Allow packet clarification holds** under **Pro
 3. Reopen the current revision and claim its task if needed. Corrections remain available. After checking the evidence and saving any changes, enter a resolution and choose **Resolve clarification**. This records an answer, not an approval.
 4. Review and approve the new revision separately. All existing extraction and reference requirements still apply. Queue a new delivery if needed.
 
+While a reason or resolution is unsaved, submit it or choose **Cancel clarification draft** before making other changes. If a save fails, the text stays in the form. Copy it before leaving or refreshing if you want to keep it.
+
 ## Review contract
 
 Use the normal reviewer session, not a processor principal. Send `PUT /api/packets/{id}/review` with `X-paprika: 1`, the current `revision`, unchanged `documents` from the packet, `approve: false` and one additional property:

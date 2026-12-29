@@ -1,4 +1,4 @@
-import { Component, computed, input, linkedSignal, output } from '@angular/core';
+import { Component, computed, input, model, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import type { Packet } from './models';
 
@@ -35,6 +35,9 @@ export interface ClarificationChange { action: 'hold' | 'resolve'; reason: strin
           (click)="decide.emit({ action: pending() ? 'resolve' : 'hold', reason: reason().trim() })">
           {{ pending() ? 'Resolve clarification' : 'Place on hold' }}
         </button>
+        @if (reason().trim()) {
+          <button mat-button type="button" [disabled]="saving()" (click)="reason.set('')">Cancel clarification draft</button>
+        }
       </details>
     </section>
   `,
@@ -44,5 +47,6 @@ export class ClarificationPanelComponent {
   disabled = input.required<boolean>();
   decide = output<ClarificationChange>();
   pending = computed(() => !!this.packet().clarification && !this.packet().clarification?.resolution);
-  reason = linkedSignal<Packet, string>({ source: this.packet, computation: () => '' });
+  saving = input.required<boolean>();
+  reason = model.required<string>();
 }

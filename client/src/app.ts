@@ -1,4 +1,4 @@
-import { Component, DestroyRef, ElementRef, computed, inject, signal, viewChild } from "@angular/core";
+import { Component, DestroyRef, ElementRef, computed, inject, linkedSignal, signal, viewChild } from "@angular/core";
 import {
   HttpClient,
   HttpErrorResponse,
@@ -194,8 +194,10 @@ export class AppComponent {
   dirty = signal(false);
   packetBusy = signal(false);
   fieldEditing = signal(false);
-  busy = computed(() => this.packetBusy() || this.fieldEditing());
-  fieldReviewBlocked = computed(() => this.linkBlocked() || this.packetBusy() || this.dirty() || this.stale() || !!(this.guidedReferenceReview() && this.references.accessMessage()));
+  clarificationReason = linkedSignal<Packet | null, string>({ source: this.packet, computation: () => "" });
+  clarifying = computed(() => !!this.clarificationReason().trim());
+  reviewEditing = computed(() => this.dirty() || this.fieldEditing() || this.clarifying());
+  busy = computed(() => this.packetBusy() || this.fieldEditing() || this.clarifying());
   error = signal("");
   notice = signal("");
   stale = signal(false);
@@ -282,13 +284,14 @@ export class AppComponent {
   readonly pageReaderNames = pageReaderNames;
   readonly localClassification = computed(() => this.packet()?.mode === "simulation" || this.packet()?.workflow?.providerProfile === "local");
   uploadReady = computed(() => this.uploadCheck().ready);
-  editable = computed(
-    () =>
-      !!this.packet() &&
-      ["review", "approved"].includes(this.packet()!.status) &&
-      !this.busy() && !this.linkBlocked() &&
-      !this.stale() && !(this.guidedReferenceReview() && this.references.accessMessage()),
+  private reviewAvailable = computed(() =>
+    !!this.packet() && ["review", "approved"].includes(this.packet()!.status) &&
+    !this.packetBusy() && !this.linkBlocked() && !this.stale() &&
+    !(this.guidedReferenceReview() && this.references.accessMessage()),
   );
+  editable = computed(() => this.reviewAvailable() && !this.fieldEditing() && !this.clarifying());
+  canClarify = computed(() => this.reviewAvailable() && !this.fieldEditing() && !this.dirty());
+  fieldReviewBlocked = computed(() => !this.reviewAvailable() || this.dirty() || this.clarifying());
   private readonly query = new URLSearchParams(window.location.search);
   readonly reviewLink = readReviewLink(this.query);
   readonly linkedPanel = viewChild<OperationsPanelComponent>("linkedPanel");
@@ -328,7 +331,7 @@ export class AppComponent {
       void this.initialize();
     }
     const beforeUnload = (e: BeforeUnloadEvent) => {
-      if (this.dirty() || this.fieldEditing() || this.catalogDirty()) {
+      if (this.reviewEditing() || this.catalogDirty()) {
         e.preventDefault();
       }
     };
@@ -650,8 +653,7 @@ export class AppComponent {
   }
   async save(approve: boolean, clarification?: ClarificationChange) {
     const packet = this.packet();
-    if (!packet || !this.editable()) return;
-    if (clarification && (this.dirty() || this.fieldEditing())) return;
+    if (!packet || (clarification ? !this.canClarify() : !this.editable())) return;
     if (approve && packet.clarification && !packet.clarification.resolution) return;
     this.packetBusy.set(true);
     this.error.set("");
@@ -701,7 +703,7 @@ export class AppComponent {
     if (!(e instanceof HttpErrorResponse) || e.status !== 400) {
       this.stale.set(true);
       this.notice.set("");
-      fallback += " Refresh the packet before retrying." + (this.dirty() ? " Copy any edits you want to keep before refreshing." : "");
+      fallback += " Refresh the packet before retrying." + (this.reviewEditing() ? " Copy any edits you want to keep before refreshing." : "");
     }
     this.fail(e, e instanceof Error && !(e instanceof HttpErrorResponse) ? `${e.message} ${fallback}` : fallback);
   }
@@ -837,17 +839,15 @@ export class AppComponent {
     const doc = this.selectedDoc();
     if (doc) this.change(doc.id, "businessReference", value);
   }
+  private downloadUrl(path: string) {
+    const packet = this.packet()!;
+    return `/api/packets/${encodeURIComponent(packet.id)}/${path}?revision=${packet.revision}`;
+  }
   exportUrl() {
-    return "/api/packets/" + encodeURIComponent(this.packet()!.id) + "/export";
+    return this.downloadUrl("export");
   }
   documentDownloadUrl(id: string) {
-    return (
-      "/api/packets/" +
-      encodeURIComponent(this.packet()!.id) +
-      "/documents/" +
-      encodeURIComponent(id) +
-      "/download"
-    );
+    return this.downloadUrl(`documents/${encodeURIComponent(id)}/download`);
   }
   clearFilters() {
     this.inboxSearch.set("");

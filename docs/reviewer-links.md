@@ -23,6 +23,10 @@ Use the packet’s 32 lowercase hexadecimal ID and positive revision, not the ta
 - An archived, missing or unauthorized packet may return the same unavailable message so that a link cannot reveal whether a packet exists. A closed task is not reopened by visiting the link. A stale link offers a separate link only if the packet has a newer revision awaiting review.
 - To correct an approved packet, select it in the advanced workspace, open Team access and tasks, and explicitly open a review task. Saving a correction clears approval. The new revision needs a separate review and approval. Completing a queue task alone is not packet approval.
 
+## Download an approved revision
+
+In a linked review and in the Guided and Advanced workspaces, PDF and ZIP links include `?revision=<packet-revision>`. If someone saves a correction, the old links return `409 Conflict` even if a merge removed the document. Reload the review, check the current packet and use its new links after approval. A URL without `revision` requests the current eligible output, not a historical copy.
+
 ## Focused checks
 
 Run `dotnet test server.Tests --filter FullyQualifiedName~OperationsPlatformTests` from the repository root. With both local servers running and [browser prerequisites installed](development.md#run-checks), run `bun run test reviewer-links.spec.ts` from `tests/`. Browser checks create synthetic packets; the sign-in view uses a simulated session while the shared authorization checks in `OperationsApiTests` use the server.

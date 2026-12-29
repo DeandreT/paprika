@@ -219,6 +219,10 @@ public sealed class ProcessorSubmissionTests : IDisposable
         Assert.Equal("blocked", held!.State);
         await Claim();
         await Save(false, new("resolve", "Order checked."));
+        var resolved = await source.GetFromJsonAsync<ProcessorResult>(
+            $"{path}/results/{current.Revision}"
+        );
+        Assert.Equal("blocked", resolved!.State);
         await Claim();
         await Save(true);
         var result = (
@@ -231,10 +235,20 @@ public sealed class ProcessorSubmissionTests : IDisposable
         Assert.True(bytes.AsSpan().StartsWith("%PDF-"u8));
         Assert.Equal(bytes, await source.GetByteArrayAsync(document.PdfUrl));
         var feed = (await source.GetFromJsonAsync<ProcessorEventPage>(path + "/events"))!;
-        Assert.Single(feed.Items, i => i.Event.Kind == "accepted");
-        Assert.Contains(feed.Items, i => i.Event.Kind == "held");
-        Assert.Contains(feed.Items, i => i.Event.Kind == "resolved");
-        Assert.Equal("approved", feed.Items.Last().Event.Kind);
+        Assert.Equal(
+            new[]
+            {
+                ("accepted", 1),
+                ("progress", 1),
+                ("progress", 1),
+                ("reviewRequired", 1),
+                ("held", 2),
+                ("corrected", 3),
+                ("resolved", 4),
+                ("approved", 5),
+            },
+            feed.Items.Select(i => (i.Event.Kind, i.Event.Revision))
+        );
         using var opened = await reviewer.PostAsJsonAsync(
             tasks + "/open",
             new OperationsOpenReview(current.Id, current.Revision)
@@ -308,6 +322,13 @@ public sealed class ProcessorSubmissionTests : IDisposable
         settings.Remove("paprika:Processor:Enabled");
         var config = Config();
         var store = new Store(config);
+        using var db = store.Open();
+        using var q = db.CreateCommand();
+        q.CommandText = """
+            SELECT 1 FROM sqlite_schema
+            WHERE name IN ('processor_submissions','processor_events','processor_transition')
+            """;
+        Assert.Null(q.ExecuteScalar());
         var operations = new OperationsPlatformStore(
             store,
             config,

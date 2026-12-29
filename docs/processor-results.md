@@ -26,7 +26,7 @@ These tests seed synthetic submissions in temporary storage and call the registe
 | `superseded` | HTTP 409. The revision or projected result no longer matches. Discard partial downloads and restart at the receipt. |
 | `approved` | HTTP 200. This is the authoritative document set at the time of the read. |
 
-The response has `packetId`, current `revision`, `state`, `resultId` and `documents`. Only approved responses have a result ID and nonempty documents. A download returns `application/pdf` or an error, never a newer revision's bytes. Loss of approval or a release block on a download returns 409. Missing authentication returns 401 when enabled. Disabled routes, missing or archived packets, out-of-scope callers and unknown document ordinals return 404. On storage failure (503), retry the same link with backoff; don't fall back to a preview.
+The response has `packetId`, current `revision`, `state`, `resultId` and `documents`. Only approved responses have a result ID and nonempty documents. A download returns `application/pdf` or an error, never a newer revision's bytes. Loss of approval or a release block on a download returns 409. Missing authentication returns 401 when enabled. Disabled routes, missing or archived packets, out-of-scope callers and unknown document ordinals return 404. On storage failure (503), retry the same link with backoff; don't fall back to a preview. If the source is unavailable on the first download, no export receipt is recorded. Once storage recovers, the same link works if the result is still eligible.
 
 ## What the set contains
 

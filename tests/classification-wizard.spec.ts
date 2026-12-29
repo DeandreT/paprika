@@ -66,6 +66,10 @@ test('guided classification preserves edits across documents and Advanced, then 
   expect((await pdf).suggestedFilename()).toMatch(/\.pdf$/);
   const approved = await (await request.get(`/api/packets/${packet.id}`)).json();
   expect(approved.status).toBe('approved');
+  await expect(page.getByTestId('guided-export')).toHaveAttribute('href',
+    `/api/packets/${packet.id}/export?revision=${approved.revision}`);
+  await expect(page.getByRole('link', { name: 'Download document 1', exact: true })).toHaveAttribute('href',
+    `/api/packets/${packet.id}/documents/${approved.documents[0].id}/download?revision=${approved.revision}`);
   expect(approved.documents[0]).toMatchObject({ type: 'pod', businessReference: 'SYNTHETIC-GUIDED-EDIT' });
   expect(new Set(approved.documents.flatMap((d: any) => d.pageIds)).size).toBe(4);
   const source = await request.get(approved.pages[0].previewUrl);

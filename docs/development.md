@@ -45,6 +45,16 @@ bun run playwright install chromium
 
 With both servers running, run `bun run test` from `tests/`, or `./scripts/verify.ps1 -Browser` from the repository root. These tests create packets in the running API. For isolation, set `paprika__DataDirectory` to a fresh local directory **before** starting the API. See [data-directory selection](recovery.md#existing-data) for defaults.
 
+## Continuous integration
+
+On pull requests and pushes to `main`, [Offline regression](../.github/workflows/regression.yml) runs the backend suite and Python discovery above, including paired evaluation. It also checks field review with `bun test tests/field-review.test.ts` from the repository root. It builds the production client and Linux API with .NET SDK 10.0.404 and Bun 1.4.5, then serves them together on loopback in local Simulation with disposable data. For the optional [real OCR tests](tesseract-ocr.md#run-the-real-ocr-tests), use a manual workflow run.
+
+To repeat the Chromium selection from `tests/` against your isolated servers, use the command below. For a single published app on port 5080, set `PAPRIKA_TEST_URL=http://127.0.0.1:5080` first. Leave screenshot and existing-packet overrides unset.
+
+```sh
+bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts hosting.spec.ts openapi.spec.ts
+```
+
 ## Check a release
 
 - **Package acceptance:** [Publish the Windows package](packaging.md), install the test dependencies and Chromium as above, then free port 5080 and run `./scripts/acceptance.ps1` from the root. It starts and stops the package in Simulation using disposable data. Pass `-PackageDirectory` for a non-default build.

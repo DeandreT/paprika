@@ -27,7 +27,7 @@ async function json<T>(response: APIResponse): Promise<T> {
   return response.json();
 }
 
-async function makePacket(request: APIRequestContext): Promise<Packet> {
+async function makePacket(request: APIRequestContext, clarifications = false): Promise<Packet> {
   const suffix = randomUUID().slice(0, 8);
   const definitionId = `dock-fields-${suffix}`;
   const workflowId = `field-review-${suffix}`;
@@ -46,7 +46,7 @@ async function makePacket(request: APIRequestContext): Promise<Packet> {
       release: { id: 'logistics', version: 1 }, mode: 'simulation', providerProfile: 'default', model: 'local-simulation-1',
       instructions: '', defaultSplit: { mode: 'consecutive', pageCount: 1, pattern: '' },
       identifierKinds: [], requiredIdentifierKinds: [],
-      capabilities: { extraction: { definitionId, version: 1, sha256: definition.sha256 } },
+      capabilities: { clarifications, extraction: { definitionId, version: 1, sha256: definition.sha256 } },
     },
   } }));
   await json(await request.post(`/api/workflows/catalog/workflow/${workflowId}/${draft.version}/publish`, {
@@ -66,6 +66,7 @@ async function makePacket(request: APIRequestContext): Promise<Packet> {
 
 test('linked review renews the lease without dropping an open field correction', async ({ page, request }) => {
   const packet = await makePacket(request);
+  await page.clock.install();
   await page.goto(`/?review=${packet.id}&revision=${packet.revision}`);
   await page.getByRole('button', { name: 'Claim', exact: true }).click();
   const renew = page.getByRole('button', { name: 'Renew lease' });
@@ -87,16 +88,56 @@ test('linked review renews the lease without dropping an open field correction',
   let resume!: () => void;
   const gate = new Promise<void>(resolve => { resume = resolve; });
   const path = `**/api/extraction/${packet.id}/corrections`;
-  await page.route(path, async route => { await gate; await route.continue(); });
+  let writes = 0;
+  await page.route(path, async route => {
+    writes++;
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
   const started = page.waitForRequest(path);
   try {
     await row.getByTestId('field-save').click();
     await started;
     await expect(renew).toBeDisabled();
+    await expect.poll(async () => (await json<Packet>(await request.get(`/api/packets/${packet.id}`))).revision)
+      .toBe(packet.revision + 1);
+    await page.clock.fastForward('01:01:00');
+    await expect(page.getByRole('alert')).toContainText('Lease expired');
   } finally {
     resume();
   }
   await expect(page.getByRole('link', { name: 'Open current review' })).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(writes).toBe(1);
+});
+
+test('linked field correction excludes a competing hold and reports a conflict after lease expiry', async ({ page, request }) => {
+  const packet = await makePacket(request, true);
+  await page.clock.install();
+  await page.goto(`/?review=${packet.id}&revision=${packet.revision}`);
+  await page.getByRole('button', { name: 'Claim', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Renew lease' })).toBeEnabled();
+  const row = page.locator('[data-testid="review-field"][data-field="dock"]');
+  await page.getByText('Request clarification', { exact: true }).click();
+  const reason = page.getByLabel('Reason for hold');
+  await reason.fill('Check the source.');
+  await expect(row.getByTestId('field-edit')).toBeDisabled();
+  await page.getByRole('button', { name: 'Cancel clarification draft' }).click();
+  await row.getByTestId('field-edit').click();
+  await expect(reason).toBeDisabled();
+  await row.getByTestId('field-category').selectOption('transcription');
+  await row.getByTestId('field-value').fill('Example');
+  await row.getByTestId('field-note').fill('Read the original.');
+  await page.route(`**/api/extraction/${packet.id}/corrections`, async route => {
+    await page.clock.fastForward('01:01:00');
+    await expect(page.getByRole('alert')).toContainText('Lease expired');
+    await route.fulfill({ status: 409, json: { error: 'Review revision changed.' } });
+  });
+  await row.getByTestId('field-save').click();
+  await expect(page.getByTestId('packet-fields').getByRole('alert')).toContainText('Review revision changed.');
+  await expect(row.getByTestId('field-note')).toHaveValue('Read the original.');
+  await expect(row.getByTestId('field-save')).toBeDisabled();
 });
 
 async function openGuidedReview(page: Page, packet: Packet) {

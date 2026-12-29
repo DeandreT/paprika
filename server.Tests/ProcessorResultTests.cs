@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using PdfSharp.Pdf.IO;
 using Xunit;
 
 namespace paprika.Tests;
@@ -201,6 +202,55 @@ public sealed class ProcessorResultTests
             .Archive(new(packet.Id, packet.Revision, true), new("operator", ["administrator"], []));
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(PathFor(packet))).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(url)).StatusCode);
+    }
+
+    [Fact]
+    public async Task MissingSourceLeavesNoReceiptAndTheSameLinkWorksAfterRestore()
+    {
+        await using var app = new Fixture();
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Processor", app.Owner);
+        var packet = app.Seed();
+        app.Store.PacketArtifacts.PublishOriginals(packet);
+        app.Store.Save(packet);
+        var url = (await Read(client, packet)).Documents[0].PdfUrl;
+        var source = app.Store.SourcePath(packet, packet.Sources[0]);
+        var parked = source + ".parked";
+
+        string? Receipt()
+        {
+            using var db = app.Store.Open();
+            using var q = db.CreateCommand();
+            q.CommandText = "SELECT sha256 FROM export_receipts WHERE packet_id=$id AND key=$key";
+            q.Parameters.AddWithValue("$id", packet.Id);
+            q.Parameters.AddWithValue(
+                "$key",
+                $"packets/{packet.Id}/exports/{packet.Revision}/document-001.pdf"
+            );
+            return (string?)q.ExecuteScalar();
+        }
+
+        File.Move(source, parked);
+        try
+        {
+            using var unavailable = await client.GetAsync(url);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+            Assert.Empty(await unavailable.Content.ReadAsByteArrayAsync());
+            Assert.Null(Receipt());
+        }
+        finally
+        {
+            File.Move(parked, source);
+        }
+
+        using var retry = await client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal("application/pdf", retry.Content.Headers.ContentType?.MediaType);
+        var bytes = await retry.Content.ReadAsByteArrayAsync();
+        using var stream = new MemoryStream(bytes);
+        using var pdf = PdfReader.Open(stream, PdfDocumentOpenMode.Import);
+        Assert.Equal(1, pdf.PageCount);
+        Assert.Equal(ArtifactStorage.Hash(bytes), Receipt());
     }
 
     [Fact]
