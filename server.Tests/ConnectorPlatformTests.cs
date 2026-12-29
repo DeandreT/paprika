@@ -91,6 +91,7 @@ public sealed class ConnectorPlatformTests : IDisposable
             }
         });
         fixture.SetConnector("delivery", "httpDelivery", endpoint: server.Url);
+        fixture.Config["paprika:Connectors:delivery:SupportsIdempotency"] = "True";
         var packet = fixture.Ready();
         var job = fixture.Deliveries.Queue("delivery", new(packet.Id, packet.Revision));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -111,6 +112,253 @@ public sealed class ConnectorPlatformTests : IDisposable
         Assert.Equal(2, keys.Count);
         Assert.All(keys, key => Assert.Equal(job.IdempotencyKey, key));
         Assert.All(hashes, hash => Assert.Equal(job.ContentHash, hash));
+    }
+
+    [Fact]
+    public async Task ConnectorCasingReusesFrozenJobAndOutputAcrossRestart()
+    {
+        var output = Directory.CreateDirectory(Path.Combine(fixture.Root, "out")).FullName;
+        fixture.SetConnector("output", "folderExport", output);
+        var packet = fixture.Ready();
+        var request = new ConnectorDeliveryRequest(packet.Id, packet.Revision);
+        var original = fixture.Deliveries.Queue("Output", request);
+        Assert.Equal("Output", original.ConnectorId);
+        Assert.Equal(fixture.Catalog.BindingHash("Output"), original.ConnectorBindingHash);
+        var reopened = new ConnectorDeliveryStore(
+            fixture.Store,
+            new ConnectorCatalog(fixture.Config),
+            fixture.References
+        );
+        Assert.Equal(original, reopened.Queue("output", request));
+        Assert.True(await reopened.ProcessNextAsync(default));
+        var delivered = reopened.Queue("OUTPUT", request);
+        Assert.Equal("delivered", delivered.Status);
+        Assert.Equal(original.IdempotencyKey, delivered.IdempotencyKey);
+        Assert.Equal(delivered, Assert.Single(reopened.All()));
+        Assert.False(await reopened.ProcessNextAsync(default));
+        Assert.Equal(
+            original.IdempotencyKey + ".zip",
+            Path.GetFileName(Assert.Single(Directory.GetFiles(output)))
+        );
+    }
+
+    [Fact]
+    public async Task AmbiguousLegacyDeliveryKeysBlockQueueDispatchAndRetry()
+    {
+        var output = Directory.CreateDirectory(Path.Combine(fixture.Root, "out")).FullName;
+        fixture.SetConnector("out", "folderExport", output);
+        var packet = fixture.Ready();
+        var request = new ConnectorDeliveryRequest(packet.Id, packet.Revision);
+        var first = fixture.Deliveries.Queue("out", request);
+        using (var connection = fixture.Store.Open())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = """
+                INSERT INTO connector_jobs
+                SELECT 'other', 'OUT', packet_id, revision,
+                    json_set(json,'$.id','other','$.connectorId','OUT','$.idempotencyKey','paperwork-other','$.connectorBindingHash',$binding),
+                    payload,next_at FROM connector_jobs WHERE id=$id
+                """;
+            command.Parameters.AddWithValue("$id", first.Id);
+            command.Parameters.AddWithValue("$binding", fixture.Catalog.BindingHash("OUT"));
+            Assert.Equal(1, command.ExecuteNonQuery());
+        }
+        var reopened = new ConnectorDeliveryStore(
+            fixture.Store,
+            fixture.Catalog,
+            fixture.References
+        );
+        Assert.Throws<InvalidDataException>(() => reopened.Queue("out", request));
+        Assert.True(await reopened.ProcessNextAsync(default));
+        Assert.True(await reopened.ProcessNextAsync(default));
+        Assert.Equal(2, reopened.All().Length);
+        Assert.All(reopened.All(), job => Assert.Equal("failed", job.Status));
+        Assert.Throws<InvalidDataException>(() => reopened.Retry(first.Id));
+        Assert.Empty(Directory.GetFiles(output));
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("\"true\"", true)]
+    [InlineData("\"True\"", true)]
+    [InlineData("false", false)]
+    [InlineData("\"invalid\"", false)]
+    public async Task JsonReceiverApprovalIsConsistentAtQueueAndDispatch(
+        string value,
+        bool approved
+    )
+    {
+        var json = $$"""
+            { "paprika:Connectors:receiver": {
+                "Kind": "httpDelivery", "Endpoint": "https://receiver.example.invalid/delivery",
+                "SupportsIdempotency": {{value}}
+            } }
+            """;
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+        var config = new ConfigurationBuilder().AddJsonStream(input).Build();
+        var calls = 0;
+        var catalog = new ConnectorCatalog(config, TimeProvider.System, () => new Handler(_ =>
+            {
+                calls++;
+                return new HttpResponseMessage(HttpStatusCode.Accepted);
+            }));
+        var deliveries = new ConnectorDeliveryStore(fixture.Store, catalog, fixture.References);
+        var packet = fixture.Ready();
+        var request = new ConnectorDeliveryRequest(packet.Id, packet.Revision);
+        if (!approved)
+        {
+            Assert.Throws<InvalidDataException>(() => deliveries.Queue("receiver", request));
+            Assert.Empty(deliveries.All());
+            const string setting = "paprika:Connectors:receiver:SupportsIdempotency";
+            var refused = config[setting];
+            config[setting] = "true";
+            deliveries.Queue("receiver", request);
+            config[setting] = refused;
+            Assert.True(await deliveries.ProcessNextAsync(default));
+            Assert.Equal("failed", Assert.Single(deliveries.All()).Status);
+            Assert.Equal(0, calls);
+            return;
+        }
+        var job = deliveries.Queue("receiver", request);
+        Assert.Equal(job, deliveries.Queue("Receiver", request));
+        Assert.True(await deliveries.ProcessNextAsync(default));
+        Assert.True(Assert.Single(deliveries.All()).TransportAcknowledged);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeliveryBodyDeadlineReleasesWriterAndPreservesReplay(bool shutdown)
+    {
+        using var stopping = new CancellationTokenSource();
+        var clock = new DeadlineClock();
+        var attempts = new List<(string Key, string Hash)>();
+        fixture.SetConnector(
+            "receiver",
+            "httpDelivery",
+            endpoint: "https://receiver.example.invalid/"
+        );
+        var catalog = new ConnectorCatalog(fixture.Config, clock, () => new Handler(request =>
+            {
+                using var bytes = request.Content!.ReadAsStream();
+                attempts.Add(
+                    (
+                        request.Headers.GetValues("Idempotency-Key").Single(),
+                        Convert
+                            .ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))
+                            .ToLowerInvariant()
+                    )
+                );
+                return attempts.Count == 1
+                    ? SlowBody(shutdown ? stopping.Cancel : clock.Expire)
+                    : new HttpResponseMessage(HttpStatusCode.Accepted);
+            }));
+        var deliveries = new ConnectorDeliveryStore(fixture.Store, catalog, fixture.References);
+        var packet = fixture.Ready();
+        var job = deliveries.Queue("receiver", new(packet.Id, packet.Revision));
+        if (shutdown)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                deliveries.ProcessNextAsync(stopping.Token)
+            );
+        else
+            Assert.True(await deliveries.ProcessNextAsync(stopping.Token));
+        var pending = Assert.Single(deliveries.All());
+        Assert.Equal("queued", pending.Status);
+        Assert.False(pending.TransportAcknowledged);
+        Assert.Equal(shutdown ? 0 : 1, pending.Attempts);
+        if (shutdown)
+            Assert.Equal(job, pending);
+        else
+            Assert.NotNull(pending.Error);
+
+        // A separate writer can immediately advance the backoff without waiting in real time.
+        using (var connection = fixture.Store.Open())
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandTimeout = 1;
+            command.CommandText = "UPDATE connector_jobs SET next_at='' WHERE id=$id";
+            command.Parameters.AddWithValue("$id", job.Id);
+            Assert.Equal(1, command.ExecuteNonQuery());
+        }
+        Assert.True(await deliveries.ProcessNextAsync(default));
+        var delivered = Assert.Single(deliveries.All());
+        Assert.True(delivered.TransportAcknowledged);
+        Assert.Equal("pending", delivered.BusinessStatus);
+        Assert.Equal(2, attempts.Count);
+        Assert.All(attempts, attempt =>
+            Assert.Equal((job.IdempotencyKey, job.ContentHash), attempt)
+        );
+    }
+
+    [Fact]
+    public async Task LookupDeadlineCoversBodyAfterSuccessfulHeaders()
+    {
+        var clock = new DeadlineClock();
+        fixture.SetConnector("lookup", "httpLookup", endpoint: "https://lookup.example.invalid/");
+        var catalog = new ConnectorCatalog(fixture.Config, clock, () =>
+            new Handler(_ => SlowBody(clock.Expire))
+        );
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            catalog.LookupAsync("lookup", "order", default)
+        );
+        Assert.IsAssignableFrom<OperationCanceledException>(error.InnerException);
+    }
+
+    private static HttpResponseMessage SlowBody(Action interrupt) =>
+        new(HttpStatusCode.OK) { Content = new StreamContent(new InterruptedStream(interrupt)) };
+
+    private sealed class InterruptedStream(Action interrupt) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default
+        )
+        {
+            interrupt();
+            Assert.True(cancellationToken.IsCancellationRequested);
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(0);
+        }
+    }
+
+    private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> respond)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        ) => Task.FromResult(respond(request));
+    }
+
+    private sealed class DeadlineClock : TimeProvider
+    {
+        private Action? expire;
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period
+        )
+        {
+            Assert.Equal(TimeSpan.FromSeconds(20), dueTime);
+            expire = () => callback(state);
+            return new OneShotTimer();
+        }
+
+        public void Expire() =>
+            (expire ?? throw new InvalidOperationException("No deadline scheduled."))();
+
+        private sealed class OneShotTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) =>
+                throw new NotSupportedException();
+
+            public void Dispose() { }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
     }
 
     [Fact]

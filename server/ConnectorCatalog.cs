@@ -12,6 +12,20 @@ public sealed record ConnectorInfo(
 
 public sealed class ConnectorCatalog(IConfiguration configuration)
 {
+    private readonly TimeProvider clock = TimeProvider.System;
+    private readonly Func<HttpMessageHandler>? createHandler;
+
+    internal ConnectorCatalog(
+        IConfiguration configuration,
+        TimeProvider clock,
+        Func<HttpMessageHandler> createHandler
+    )
+        : this(configuration)
+    {
+        this.clock = clock;
+        this.createHandler = createHandler;
+    }
+
     internal IConfigurationSection Configuration(string id)
     {
         if (!System.Text.RegularExpressions.Regex.IsMatch(id, "^[a-zA-Z0-9_-]{1,80}$"))
@@ -88,12 +102,13 @@ public sealed class ConnectorCatalog(IConfiguration configuration)
                 "A configured HTTPS endpoint (or loopback test endpoint) is required."
             );
         var client = new HttpClient(
-            new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                UseProxy = false,
-            }
+            createHandler?.Invoke()
+                ?? new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    UseCookies = false,
+                    UseProxy = false,
+                }
         )
         {
             Timeout = TimeSpan.FromSeconds(20),
@@ -104,6 +119,43 @@ public sealed class ConnectorCatalog(IConfiguration configuration)
         if (!string.IsNullOrEmpty(token))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return (client, request);
+    }
+
+    internal async Task<byte[]> SendBoundedAsync(
+        HttpClient client,
+        HttpRequestMessage request,
+        bool delivery,
+        CancellationToken ct
+    )
+    {
+        // ResponseHeadersRead ends HttpClient's timeout at the headers. Keep the same
+        // deadline through the final read, including for a slow, chunked response.
+        using var deadline = new CancellationTokenSource(client.Timeout, clock);
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        try
+        {
+            using var response = await client.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                attempt.Token
+            );
+            if (!delivery && !response.IsSuccessStatusCode)
+                throw new HttpRequestException("Lookup unavailable.");
+            var bytes = await BoundedAsync(
+                response.Content,
+                delivery ? 64 * 1024 : 256 * 1024,
+                attempt.Token
+            );
+            attempt.Token.ThrowIfCancellationRequested();
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException("Delivery transport did not acknowledge.");
+            return bytes;
+        }
+        catch (OperationCanceledException ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new HttpRequestException("Connector request timed out.", ex);
+        }
     }
 
     internal static async Task<byte[]> BoundedAsync(
@@ -139,14 +191,7 @@ public sealed class ConnectorCatalog(IConfiguration configuration)
         using var client = pair.Client;
         using var request = pair.Request;
         request.Content = JsonContent.Create(new { reference }, options: Contract.Json);
-        using var response = await client.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            ct
-        );
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException("Lookup unavailable.");
-        var bytes = await BoundedAsync(response.Content, 256 * 1024, ct);
+        var bytes = await SendBoundedAsync(client, request, delivery: false, ct);
         var rows = JsonSerializer.Deserialize<ReferenceEntry[]>(bytes, Contract.Json)
             ?? throw new InvalidDataException("Invalid lookup response.");
         if (
