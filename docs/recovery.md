@@ -66,13 +66,25 @@ Back up the stopped installation before upgrading. Use the matching package laun
 
 ## Repeatable isolated verification
 
-Use published packages, Python 3 and a free port 5080. From the repository root:
+To repeat [Windows CI](../.github/workflows/windows-recovery.yml), use Windows, PowerShell 7.4+, the .NET 10 ASP.NET Core runtime, Python 3 with SQLite on `PATH` as `python`, a free loopback port 5080 and local temporary space for two package copies. Use trusted, complete [Windows packages](packaging.md), not bare API builds. The previous package must be from `fcacb62df6cf3857172b6b453d784dd320c60f6b`. Set the candidate revision to its full commit ID (`git rev-parse HEAD` below assumes the candidate package matches this checkout). From the candidate repository root:
 
 ```powershell
-./scripts/recovery-check.ps1 -PackageDirectory ./artifacts/publish-platform -SeedPackageDirectory ./artifacts/publish-workflows
-./scripts/durability-check.ps1 -PackageDirectory ./artifacts/publish-platform
+./scripts/recovery-check.ps1 -SeedPackageDirectory './artifacts/previous package' `
+    -PackageDirectory './artifacts/candidate package' -CandidateRevision (git rev-parse HEAD)
 ```
 
-Both scripts use disposable Simulation data and only their own processes. `recovery-check.ps1` seeds a reviewed packet and simulated delivery, restores to a fresh directory, removes the original test tree and checks hashes, history, export provenance, fresh processing and delivery. It rejects modified backups and unsafe manifest paths. Regenerated export timestamps can differ; retained artifacts are checked byte-for-byte. The optional seed package uses its own DLL, configuration prefix and request marker.
+The runner needs no build, credentials or existing application data. It copies the packages into fresh paths containing spaces, checks the DLL revisions, launcher, UI, documentation and notice inventories, then starts each copied `run-published.ps1` from outside its package. It checks the listener belongs to that launcher, the served index matches the package, and the API reports Simulation. Revision metadata checks identity, not authenticity.
+
+1. The previous version creates two synthetic packets, saves reviews, approves both and produces downloads and simulated deliveries. The candidate opens that same data tree. The check compares the complete original and export file sets, all approved PDF and ZIP bytes, history and delivery receipts against the historical results.
+2. With its own host stopped, the runner backs up the upgraded tree and restores into a different directory. It compares every path, length and SHA-256, moves the original out of the way and checks both packets again through the API. The packaged [storage check](storage.md#report-and-exit-status) must return `clean` before and after upgrade, on the backup and restored data, without changing files. Separate disposable copies with a changed original, approved bundle or backup delivery must report `findings`. Restore must reject tampering and unsafe manifest paths.
+3. After restore, a new run uses `transient-once`. Two attempts and a duplicate submission must yield one delivery ID and one new local ZIP with one matching receipt. Its recorded SHA-256 must match the download before and after another restart. This tests local simulation, not a remote acknowledgment, cloud recovery or a crash during retry.
+
+The harness force-stops only its test processes and uses SQLite to checkpoint its own synthetic databases before taking stopped baselines. It never discards journals or repairs a backup. It removes its temporary tree on exit. Without `-CandidateRevision`, the older DLL-only smoke mode skips pinned identity, launcher and historical approved-byte checks. It isn't equivalent to CI.
+
+For a separate forced-stop retry exercise, use a clean shell without provider settings:
+
+```powershell
+./scripts/durability-check.ps1 -PackageDirectory './artifacts/candidate package'
+```
 
 `durability-check.ps1` force-stops its own process during a retry. A read-only SQLite probe confirms a pending envelope for that generation and no matching dead letter before backup. After restore, it checks further attempts, exhaustion, dead-letter persistence and operator replay without changing approved history.

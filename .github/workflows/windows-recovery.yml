@@ -1,0 +1,77 @@
+name: Windows package and recovery
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PREVIOUS_REVISION: fcacb62df6cf3857172b6b453d784dd320c60f6b
+      # Preserve committed line endings in both checkouts before formatting checks.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DeandreT/paprika
+          ref: ${{ env.PREVIOUS_REVISION }}
+          path: previous
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.404'
+      - name: Check both revisions and select build tools
+        run: |
+          $previous = git -C previous rev-parse HEAD
+          if ($LASTEXITCODE -or $previous -cne $env:PREVIOUS_REVISION) { throw 'Wrong previous checkout.' }
+          $candidate = git -C candidate rev-parse HEAD
+          if ($LASTEXITCODE -or $candidate -cne $env:GITHUB_SHA -or $previous -eq $candidate) { throw 'Wrong candidate checkout.' }
+          foreach ($checkout in 'previous', 'candidate') {
+            $endings = @(git -C $checkout ls-files --eol -- 'server/*.cs' 'server/*.csproj')
+            if ($LASTEXITCODE -or !$endings.Count -or ($endings -notmatch '^i/(\S+)\s+w/\1\s')) {
+              throw "Could not verify committed C# line endings in $checkout."
+            }
+          }
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          if ($LASTEXITCODE) { throw 'SDK selection failed.' }
+          npm install --prefix "$env:RUNNER_TEMP/bun" --ignore-scripts --no-audit --no-fund '@oven/bun-windows-x64@1.4.5'
+          if ($LASTEXITCODE) { throw 'Bun installation failed.' }
+          "$env:RUNNER_TEMP/bun/node_modules/@oven/bun-windows-x64/bin" >> $env:GITHUB_PATH
+      - name: Check tool versions and package assembly guards
+        working-directory: candidate
+        run: |
+          if ((bun --version) -ne '1.4.5' -or (dotnet --version) -ne '10.0.404') { throw 'Unexpected build tools.' }
+          python --version
+          if ($LASTEXITCODE) { throw 'Python is required.' }
+          ./scripts/packaging/test-assembly.ps1
+      - name: Check legacy record preservation
+        working-directory: candidate
+        timeout-minutes: 2
+        run: |
+          python -I -B -m unittest discover -s tests -p test_legacy_records.py
+          if ($LASTEXITCODE) { throw 'Legacy record checks failed.' }
+      - name: Package previous revision with its own script
+        working-directory: previous
+        run: ./scripts/publish.ps1 -OutputDirectory "$env:RUNNER_TEMP/previous package"
+      - name: Package candidate with its own script
+        working-directory: candidate
+        run: ./scripts/publish.ps1 -OutputDirectory "$env:RUNNER_TEMP/candidate package"
+      - name: Check relocated launchers, upgrade, retry and stopped recovery
+        working-directory: candidate
+        timeout-minutes: 12
+        run: |
+          ./scripts/recovery-check.ps1 -SeedPackageDirectory "$env:RUNNER_TEMP/previous package" `
+            -PackageDirectory "$env:RUNNER_TEMP/candidate package" -CandidateRevision $env:GITHUB_SHA

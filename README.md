@@ -20,6 +20,7 @@ On later runs, omit `-Install`. Press **Ctrl+C** to stop both the API and the we
 
 - [Run the API and web app in separate terminals](docs/development.md#run-in-separate-terminals), including on Linux.
 - [Build or run the Windows package](docs/packaging.md) to serve the UI and API from one .NET process.
+- [Rehearse an upgrade and restore](docs/recovery.md#repeatable-isolated-verification) on Windows with two packages and disposable Simulation data.
 
 ## Documentation
 

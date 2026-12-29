@@ -2,6 +2,12 @@ using System.Net;
 using Microsoft.AspNetCore.Http.Features;
 using paprika;
 
+if (args.Length > 0 && args[0].Equals("storage-check", StringComparison.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = StorageCheck.Run(args[1..], Console.Out);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Host.UsePacketMessaging();
 var hosting = new HostingPolicy(builder.Configuration);
