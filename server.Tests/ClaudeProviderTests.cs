@@ -35,6 +35,7 @@ public sealed class ClaudeProviderTests
     private const string Type = "warehouse-receipt";
     private const string WorkflowId = "claude-mixed";
     private const string TessDirectoryVariable = "PAPRIKA_TEST_TESSERACT_DIRECTORY";
+    private const string TessVersionVariable = "PAPRIKA_TEST_TESSERACT_VERSION";
     private const string TessShipment = "00824751";
 
     [Theory]
@@ -1365,8 +1366,12 @@ public sealed class ClaudeProviderTests
     {
         public LocalTesseractFactAttribute()
         {
-            if (Environment.GetEnvironmentVariable(TessDirectoryVariable) is null)
-                Skip = $"Set {TessDirectoryVariable} to run the portable Tesseract combination.";
+            if (
+                Environment.GetEnvironmentVariable(TessDirectoryVariable) is null
+                && Environment.GetEnvironmentVariable(TessVersionVariable) is null
+            )
+                Skip =
+                    $"Set {TessDirectoryVariable} and {TessVersionVariable} to run the portable Tesseract combination.";
         }
     }
 
@@ -1694,6 +1699,14 @@ public sealed class ClaudeProviderTests
             string? tessDirectory = tesseract
                 ? Environment.GetEnvironmentVariable(TessDirectoryVariable)
                 : null;
+            var tessVersion = tesseract
+                ? Environment.GetEnvironmentVariable(TessVersionVariable)
+                : "5.4.0.20240606";
+            if (tesseract)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(tessDirectory));
+                Assert.False(string.IsNullOrWhiteSpace(tessVersion));
+            }
             builder.ConfigureAppConfiguration(
                 (_, config) =>
                     config.AddInMemoryCollection(
@@ -1732,7 +1745,7 @@ public sealed class ClaudeProviderTests
                             ["paprika:Tesseract:TessdataDirectory"] = tessDirectory is null
                                 ? ""
                                 : Path.Combine(tessDirectory, "tessdata"),
-                            ["paprika:Tesseract:Version"] = "5.4.0.20240606",
+                            ["paprika:Tesseract:Version"] = tessVersion,
                         }
                     )
             );
