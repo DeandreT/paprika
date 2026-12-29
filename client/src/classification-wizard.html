@@ -91,7 +91,8 @@
               <label>Document type<select data-testid="guided-document-type" [ngModel]="doc.type" (ngModelChange)="w.change(doc.id, 'type', $event)" [disabled]="!w.editable()">@for (type of w.reviewTypes(); track type.id) { <option [value]="type.id">{{ type.label }}</option> }</select></label>
               <label [class.required-field]="w.shipmentRequired()">{{ w.referenceLabel() }}<input data-testid="guided-reference" [ngModel]="doc.businessReference" (ngModelChange)="w.change(doc.id, 'businessReference', $event)" [disabled]="!w.editable()" [placeholder]="w.referenceHint()" [required]="w.shipmentRequired()" [attr.aria-invalid]="w.shipmentRequired() && doc.type !== 'unknown' && !doc.businessReference.trim()" /></label>
               @if (packet.workflow?.capabilities?.clarifications) {
-                <app-clarification-panel [packet]="packet" [disabled]="!w.editable() || w.dirty() || w.fieldEditing()"
+                <app-clarification-panel [packet]="packet" [disabled]="!w.canClarify()" [saving]="w.packetBusy()"
+                  [(reason)]="w.clarificationReason"
                   (decide)="w.save(false, $event)" />
               }
               @if (w.guidedReferenceReview()) {
@@ -148,7 +149,7 @@
                 <details [open]="w.shipmentRequired() && !doc.businessReference.trim()"><summary>{{ w.shipmentRequired() ? 'Shipment IDs found on this document' : 'Suggested references' }}</summary>@for (candidate of w.guidedCandidates(); track $index) { <div class="reference-candidate"><strong>{{ candidate.value }}</strong><p class="small muted">{{ candidate.evidence }}</p><button mat-button (click)="w.useReference(candidate.value)" [disabled]="!w.editable()">{{ w.shipmentRequired() ? 'Use as Shipment ID' : 'Use reference' }}</button></div> }</details>
               }
               @if (doc.reviewReasons.length) { <details><summary>Review notes</summary><ul class="small">@for (reason of doc.reviewReasons; track $index) { <li>{{ reason }}</li> }</ul></details> }
-              <div class="catalog-actions"><button mat-stroked-button data-testid="guided-save" (click)="w.save(false)" [disabled]="!w.editable() || !w.dirty()">Save draft</button><span class="small muted">{{ w.fieldEditing() ? 'Editing field' : w.dirty() ? 'Unsaved changes' : 'Saved' }}</span></div>
+              <div class="catalog-actions"><button mat-stroked-button data-testid="guided-save" (click)="w.save(false)" [disabled]="!w.editable() || !w.dirty()">Save draft</button><span class="small muted">{{ w.clarifying() ? 'Unsaved clarification' : w.fieldEditing() ? 'Editing field' : w.dirty() ? 'Unsaved changes' : 'Saved' }}</span></div>
               @if (packet.workflow?.capabilities?.extraction) {
                 @if (w.dirty()) { <p class="small muted">Save the document changes before editing extracted fields.</p> }
                 <app-packet-fields [packet]="packet" [documentId]="doc.id" [disabled]="w.fieldReviewBlocked()" (editingChanged)="w.fieldEditing.set($event)" (saved)="w.fieldSaved($event)" (reloadPacket)="w.open(packet.id)" />

@@ -77,6 +77,44 @@ test('queue link survives reload, split and merge close only the saved revision,
   expect(active).toEqual([expect.objectContaining({ packetRevision: approvedRevision + 1, state: 'available' })]);
 });
 
+test('approved correction links cannot download a later approval from another tab', async ({ page, context, request }) => {
+  const packet = await sample(request);
+  const openCorrection = async (revision: number) => {
+    const opened = await request.post(`${operations}/tasks/open`, { headers, data: { packetId: packet.id, revision } });
+    expect(opened.ok()).toBeTruthy();
+    await page.goto(link(packet.id, revision));
+    await expect(page.getByTestId('packet-name')).toHaveText(packet.name);
+  };
+  const other = await context.newPage();
+  await other.goto(link(packet.id, packet.revision));
+  await other.getByTestId('approve-review').click();
+  await expect(other.getByText(/Review complete. Packet approved at revision 2\./)).toBeVisible();
+  await openCorrection(2);
+  const pdf = page.getByTestId('document-download').first();
+  const zip = page.getByTestId('export-packet');
+  await expect(pdf).toHaveAttribute('href', /\/download\?revision=2$/);
+  await expect(zip).toHaveAttribute('href', /\/export\?revision=2$/);
+
+  await other.goto(page.url());
+  await other.getByPlaceholder('Add a reference').first().fill('Corrected reference');
+  await other.getByRole('button', { name: 'Save correction for review' }).click();
+  await other.getByRole('link', { name: 'Open current review' }).click();
+  await other.getByTestId('approve-review').click();
+  await expect(other.getByText(/Review complete. Packet approved at revision 4\./)).toBeVisible();
+  for (const download of [pdf, zip]) {
+    const response = await request.get((await download.getAttribute('href'))!);
+    expect(response.status()).toBe(409);
+  }
+
+  await openCorrection(4);
+  for (const download of [pdf, zip]) {
+    await expect(download).toHaveAttribute('href', /\?revision=4$/);
+    const started = page.waitForEvent('download');
+    await download.click();
+    expect(await (await started).failure()).toBeNull();
+  }
+});
+
 test('shared sign-in keeps the exact target and a competing claim cannot switch packets', async ({ page, request }) => {
   const packet = await sample(request);
   let signedIn = false;

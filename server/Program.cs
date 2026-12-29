@@ -188,7 +188,7 @@ api.MapGet("/packets/{id}/history", (string id, Store store) =>
     .Produces<ApiError>(404);
 api.MapGet(
         "/packets/{id}/documents/{documentId}/download",
-        (string id, string documentId, Store store) =>
+        (string id, string documentId, string[]? revision, Store store) =>
         {
             return store.WithApprovedRevision<IResult>(
                 id,
@@ -205,6 +205,7 @@ api.MapGet(
                 },
                 packet =>
                 {
+                    ValidateDownloadRevision(packet, revision);
                     if (!packet.Documents.Any(d => d.Id == documentId))
                         throw new WorkflowException(404, "Document not found.");
                 }
@@ -213,7 +214,9 @@ api.MapGet(
     )
     .WithName("DownloadDocument")
     .WithSummary("Download one approved document PDF")
+    .WithDescription("Optionally specify one positive packet revision. A mismatch returns 409.")
     .Produces(200, contentType: "application/pdf")
+    .Produces<ApiError>(400)
     .Produces<ApiError>(404)
     .Produces<ApiError>(409);
 api.MapPost("/packets/demo", (Store store) => Results.Ok(Public(Worker.Demo(store))))
@@ -422,19 +425,24 @@ api.MapGet("/packets/{id}/sources/{sourceId}", (string id, string sourceId, Stor
     )
     .Produces(416)
     .Produces<ApiError>(404);
-api.MapGet("/packets/{id}/export", (string id, Store store) =>
+api.MapGet("/packets/{id}/export", (string id, string[]? revision, Store store) =>
     {
-        return store.WithApprovedRevision<IResult>(id, (db, tx, p) =>
-            Results.File(
-                Pdfs.ApprovedExport(db, tx, p, store),
-                "application/zip",
-                $"packet-{p.Id}-r{p.Revision}.zip"
-            )
+        return store.WithApprovedRevision<IResult>(
+            id,
+            (db, tx, p) =>
+                Results.File(
+                    Pdfs.ApprovedExport(db, tx, p, store),
+                    "application/zip",
+                    $"packet-{p.Id}-r{p.Revision}.zip"
+                ),
+            packet => ValidateDownloadRevision(packet, revision)
         );
     })
     .WithName("ExportPacket")
     .WithSummary("Download approved document PDFs and provenance manifest as ZIP")
+    .WithDescription("Optionally specify one positive packet revision. A mismatch returns 409.")
     .Produces(200, contentType: "application/zip")
+    .Produces<ApiError>(400)
     .Produces<ApiError>(404)
     .Produces<ApiError>(409);
 api.MapPost("/packets/{id}/retry", (string id, Store store) =>
@@ -534,5 +542,20 @@ app.MapFallback("/openapi/{**path}", () => Results.NotFound()).ExcludeFromDescri
 app.MapFallbackToFile("index.html").ExcludeFromDescription();
 app.Run();
 static PacketResponse Public(Packet p) => PacketResponse.From(p);
+
+static void ValidateDownloadRevision(Packet packet, string[]? revision)
+{
+    if (revision is null or [])
+        return;
+    if (
+        revision is not [var value]
+        || !value.All(char.IsAsciiDigit)
+        || !int.TryParse(value, out var expected)
+        || expected < 1
+    )
+        throw new WorkflowException(400, "Specify one positive packet revision.");
+    if (packet.Revision != expected)
+        throw new WorkflowException(409, "Packet revision changed. Reload the review.");
+}
 
 public partial class Program;

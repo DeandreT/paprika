@@ -174,7 +174,7 @@ export class PacketFieldsComponent implements OnChanges, OnDestroy {
   }
   private current(draft: Draft) {
     return this.draft() === draft && this.packet().id === draft.packetId && this.packet().revision === draft.revision
-      && this.run()?.id === draft.runId && !this.disabled();
+      && this.run()?.id === draft.runId;
   }
   async save() {
     const draft = this.draft();
@@ -190,8 +190,9 @@ export class PacketFieldsComponent implements OnChanges, OnDestroy {
         const page = this.page(), span = this.span();
         if (!page || !span || page.id !== span.pageId) return;
         evidence.push({ ...span, textSha256: await pageHash(page.text) });
-        if (!this.current(draft)) return;
+        if (!this.current(draft) || this.disabled()) return;
       }
+      // Permission gates dispatch, not the outcome of a request already sent.
       const response = await firstValueFrom(this.http.post<{ packet: Packet }>(
         `/api/extraction/${encodeURIComponent(draft.packetId)}/corrections`,
         { runId: draft.runId, revision: draft.revision, documentId: draft.documentId, field: draft.field.definition.name,

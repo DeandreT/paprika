@@ -84,8 +84,14 @@ test('reviewer can load a synthetic packet, inspect PDF pages, approve and downl
     })
   )).toBe(true);
   await expect(page.locator('.preview-error')).toHaveCount(0);
+  const approval = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/review'));
   await page.getByTestId('approve-review').click();
+  const approved = await (await approval).json();
   await expect(page.getByTestId('export-packet')).toBeEnabled();
+  await expect(page.getByTestId('export-packet')).toHaveAttribute('href',
+    `/api/packets/${approved.id}/export?revision=${approved.revision}`);
+  await expect(page.getByTestId('document-download').first()).toHaveAttribute('href',
+    `/api/packets/${approved.id}/documents/${approved.documents[0].id}/download?revision=${approved.revision}`);
   const downloadEvent = page.waitForEvent('download');
   await page.getByTestId('export-packet').click();
   const download = await downloadEvent;
