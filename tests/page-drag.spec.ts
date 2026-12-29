@@ -65,10 +65,18 @@ test('drag reorders wrapped thumbnails and dropdown movement remains available o
   const cards = page.getByTestId('document-card');
   await expect(cards).toHaveCount(4);
   const move = page.getByRole('combobox', { name: 'Move page to document', exact: true });
+  const destination = move.locator('option').filter({ hasText: /^\s*1 ·/ });
+  const firstDocument = cards.first().getByTestId('page-item');
   for (let i = 0; i < 3; i++) {
-    await cards.nth(1).getByTestId('page-item').first().click();
-    const destination = await move.locator('option').nth(1).getAttribute('value');
-    await move.selectOption(destination!);
+    const source = cards.nth(1).getByTestId('page-item');
+    const movedId = await source.getAttribute('data-page-id');
+    await source.click();
+    await expect(source).toHaveAttribute('aria-pressed', 'true');
+    await expect(destination).toHaveCount(1);
+    await move.selectOption((await destination.getAttribute('value'))!);
+    await expect(cards).toHaveCount(3 - i);
+    await expect(firstDocument).toHaveCount(3 + i);
+    await expect(firstDocument.last()).toHaveAttribute('data-page-id', movedId!);
   }
   await expect(cards).toHaveCount(1);
   const pages = page.getByTestId('page-item');

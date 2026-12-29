@@ -123,7 +123,8 @@ test('split, merge, reorder and relabel survive saving; edits invalidate an earl
   await expect(page.getByTestId('export-packet')).toBeDisabled();
   await page.getByTestId('approve-review').click();
   await expect(page.getByTestId('export-packet')).toBeDisabled();
-  await expect(page.getByRole('status')).toContainText('approval');
+  const notice = page.getByRole('status').filter({ hasText: 'Changes saved.' });
+  await expect(notice).toContainText('Previous approval was cleared; approve this revised packet to export.');
   const latest = await (await request.get(`/api/packets/${saved.id}`)).json();
   expect(latest.status).toBe('review');
 });
