@@ -3,7 +3,11 @@ namespace paprika;
 public sealed record ConnectorImportRequest(
     string? WorkflowId = null,
     int? WorkflowVersion = null,
-    bool TestRun = false
+    bool TestRun = false,
+    // Keep the serialized request in existing folder intake keys unchanged when unpinned.
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )] int? WorkflowRevision = null
 );
 
 public sealed record ConnectorImportResult(

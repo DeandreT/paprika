@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -342,6 +343,99 @@ public sealed partial class GraphMailboxCoreTests : IDisposable
         Assert.Equal(file.Id, receipt.Attachments[5].AttachmentId);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyAcceptedArchivesSpendThePageBudgetAcrossRestartAndDelta(bool invalidEntry)
+    {
+        var path = Path.Combine(root, "full.pdf");
+        Pdfs.Synthetic(path, Enumerable.Repeat("Shipment", 250).ToArray());
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var pdf = zip.CreateEntry("full.pdf").Open())
+                pdf.Write(File.ReadAllBytes(path));
+            if (invalidEntry)
+            {
+                using var text = zip.CreateEntry("note.txt").Open();
+                text.Write("unsupported"u8);
+            }
+        }
+        mail.Files["a"] = buffer.ToArray();
+        mail.Parts =
+        [
+            Part("c") with
+            {
+                Name = "C.pdf",
+            },
+            Part("a") with
+            {
+                Name = "A.zip",
+            },
+            Part("b") with
+            {
+                Name = "B.pdf",
+            },
+        ];
+
+        var first = await Run();
+        Assert.Equal("current", first.State);
+        var receipt = Assert.Single(first.Receipts);
+        Assert.Equal("imported", receipt.Status);
+        Assert.Equal(
+            invalidEntry
+                ? new[] { "rejected", "imported", "imported" }
+                : new[] { "imported", "rejected", "rejected" },
+            receipt.Attachments.Select(item => item.Status)
+        );
+        Restart();
+        var replay = await Run();
+        Assert.Equal("current", replay.State);
+        var saved = Assert.Single(replay.Receipts);
+        Assert.Equal(receipt.Sequence, saved.Sequence);
+        Assert.Equal(receipt.Attachments, saved.Attachments);
+        var packet = Assert.Single(store.All());
+        Assert.Equal(receipt.PacketId, packet.Id);
+        Assert.Equal(
+            invalidEntry ? new[] { "B.pdf", "C.pdf" } : new[] { "A.zip" },
+            packet.Attachments.Select(file => file.Name)
+        );
+        Assert.Equal(invalidEntry ? 2 : 250, packet.Sources.Sum(source => source.PageCount));
+        Assert.Equal(
+            packet.Attachments.Select(file => file.Id),
+            saved
+                .Attachments.Where(item => item.Status == "imported")
+                .Select(item => item.AttachmentId)
+        );
+        Assert.Equal(new string?[] { null, Cursor }, mail.Cursors);
+        Assert.Equal(new[] { "a", "b", "c" }, mail.Downloads);
+    }
+
+    [Fact]
+    public async Task FailedCommitAfterRemovingInvalidFileLeavesTheWholeMessagePending()
+    {
+        mail.Parts = [Part("a"), Part("b")];
+        mail.Invalid = "a";
+        Sql(
+            "CREATE TRIGGER pause_import BEFORE INSERT ON packets BEGIN SELECT RAISE(ABORT, 'paused'); END;"
+        );
+        var paused = await Run();
+        Assert.Equal("waiting", paused.State);
+        Assert.Equal(1, paused.PendingMessages);
+        Assert.Empty(paused.Receipts);
+        Assert.Empty(store.All());
+
+        Sql("DROP TRIGGER pause_import");
+        Restart();
+        clock.Now = paused.NotBefore!.Value;
+        var receipt = Assert.Single((await Run()).Receipts);
+        Assert.Equal(
+            new[] { "rejected", "imported" },
+            receipt.Attachments.Select(item => item.Status)
+        );
+        Assert.Equal(Assert.Single(store.All()).Id, receipt.PacketId);
+    }
+
     [Fact]
     public async Task SharedHostRestrictsSyncAndStatusAndChecksWorkflowForProvenance()
     {
@@ -429,6 +523,7 @@ public sealed partial class GraphMailboxCoreTests : IDisposable
     private sealed class Mail : IGraphMailboxTransport
     {
         internal byte[] Document = [];
+        internal Dictionary<string, byte[]> Files = [];
         internal GraphMessage[] Messages = [new(Hidden, false)];
         internal GraphAttachment[] Parts = [Part("a")];
         internal List<string?> Cursors = [];
@@ -483,7 +578,10 @@ public sealed partial class GraphMailboxCoreTests : IDisposable
                 throw new GraphMailboxException(GraphFailure.TooLarge);
             if (DownloadError is not null)
                 throw DownloadError;
-            var bytes = attachmentId == Invalid ? "broken"u8.ToArray() : Document;
+            var bytes =
+                attachmentId == Invalid
+                    ? "broken"u8.ToArray()
+                    : Files.GetValueOrDefault(attachmentId, Document);
             return bytes.Length <= maximumBytes
                 ? Task.FromResult(bytes)
                 : throw new GraphMailboxException(GraphFailure.TooLarge);

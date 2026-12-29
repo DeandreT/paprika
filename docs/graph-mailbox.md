@@ -61,7 +61,7 @@ If loss is unavoidable, recheck status and the pending locator. POST `/acknowled
 
 ## Reconcile attachments and repeated mail
 
-New eligible files from one message go into one packet in Graph attachment ID order. Check each attachment outcome, even on `imported` receipts. Valid siblings can survive individual validation failures. With no accepted files, look for `ignored` or `rejected`.
+New eligible files from one message go into one packet in Graph attachment ID order. Check each attachment outcome, even on `imported` receipts. If a file fails validation, Paprika checks the remaining files again in order without counting the rejected file against packet limits. For example, a ZIP containing a valid 250-page PDF and an unsupported text file is rejected as a whole, but later PDFs can still be imported. This check reuses downloaded bytes and doesn't reset download limits. With no accepted files, look for `ignored` or `rejected`.
 
 - `inline` skips embedded images and other inline parts. `nonDocument` skips attached items and references. Only PDF, PNG, JPEG, ZIP, DOCX and XLSX files are eligible; other formats are `unsupported`. Empty or invalid files can be `rejected`. [Normal packet limits](api.md#file-limits-and-retries) apply, including 250 pages and local Office rendering requirements.
 - A **current listing** over 500 distinct attachment IDs, including inline parts, records `attachmentOverflow` and skips the message without a partial import.
