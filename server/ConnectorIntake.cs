@@ -17,38 +17,46 @@ public sealed class ConnectorIntake(ConnectorCatalog catalog, PacketIntake intak
                 break;
             ct.ThrowIfCancellationRequested();
             var info = new FileInfo(path);
-            var extension = info.Extension.ToLowerInvariant();
-            if (!PacketIntake.IsSupported(extension))
+            if (!PacketIntake.IsSupported(info.Extension.ToLowerInvariant()))
                 continue;
-            try
-            {
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    results.Add(
-                        new(info.Name, "rejected", null, "Folder intake cannot read links.")
-                    );
-                    continue;
-                }
-                var packet = new Packet { Name = info.Name };
-                packet.Audit.Add(
-                    new(DateTimeOffset.UtcNow, "configured folder import", packet.Revision, actor)
-                );
-                var accepted = await intake.SubmitAsync(
-                    packet,
-                    [
-                        new(info.Name, info.Length, () =>
-                            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
-                        ),
-                    ],
-                    null,
-                    new(
-                        request.WorkflowId,
-                        request.WorkflowVersion,
-                        request.TestRun,
-                        request.WorkflowRevision
+            results.Add(await ImportFileAsync(id, request, info, ct, actor));
+        }
+        return results.ToArray();
+    }
+
+    internal static WorkflowSelection Selection(ConnectorImportRequest request) =>
+        new(request.WorkflowId, request.WorkflowVersion, request.TestRun, request.WorkflowRevision);
+
+    internal async Task<ConnectorImportResult> ImportFileAsync(
+        string id,
+        ConnectorImportRequest request,
+        FileInfo info,
+        CancellationToken ct,
+        string? actor,
+        Action<string, string>? staged = null
+    )
+    {
+        try
+        {
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                return new(info.Name, "rejected", null, "Folder intake cannot read links.");
+            var packet = new Packet { Name = info.Name };
+            packet.Audit.Add(
+                new(DateTimeOffset.UtcNow, "configured folder import", packet.Revision, actor)
+            );
+            var accepted = await intake.SubmitAsync(
+                packet,
+                [
+                    new(info.Name, info.Length, () =>
+                        info.Open(FileMode.Open, FileAccess.Read, FileShare.Read)
                     ),
-                    ct,
-                    attachment =>
+                ],
+                null,
+                Selection(request),
+                ct,
+                attachment =>
+                {
+                    var key =
                         "connector:"
                         + ReferencePolicies.Hash(
                             new
@@ -58,32 +66,29 @@ public sealed class ConnectorIntake(ConnectorCatalog catalog, PacketIntake intak
                                 attachment.Sha256,
                                 request,
                             }
-                        ),
-                    rawLimit: 20L * 1024 * 1024
-                );
-                results.Add(
-                    new(
-                        info.Name,
-                        accepted.Packet is null
-                            ? accepted.Code == 503
-                                ? "unavailable"
-                                : "rejected"
-                            : accepted.Replayed
-                                ? "duplicate"
-                                : "imported",
-                        accepted.Packet?.Id,
-                        accepted.Error?.Error,
-                        accepted.Error?.Files.SingleOrDefault()
-                    )
-                );
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                results.Add(
-                    new(info.Name, "unavailable", null, "The folder file could not be read.")
-                );
-            }
+                        );
+                    staged?.Invoke(key, packet.Id);
+                    return key;
+                },
+                rawLimit: 20L * 1024 * 1024
+            );
+            return new(
+                info.Name,
+                accepted.Packet is null
+                    ? accepted.Code == 503
+                        ? "unavailable"
+                        : "rejected"
+                    : accepted.Replayed
+                        ? "duplicate"
+                        : "imported",
+                accepted.Packet?.Id,
+                accepted.Error?.Error,
+                accepted.Error?.Files.SingleOrDefault()
+            );
         }
-        return results.ToArray();
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(info.Name, "unavailable", null, "The folder file could not be read.");
+        }
     }
 }

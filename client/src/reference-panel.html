@@ -34,45 +34,15 @@
   <details>
     <summary>Configured connectors</summary>
     <p>Roots, URLs and credentials are configured only on the server. No downstream-specific contract is assumed.</p>
-    <label>Import workflow ID (blank uses routing) <input [(ngModel)]="workflowId"></label>
-    <label>Import published version <input type="number" min="1" [(ngModel)]="workflowVersion"></label>
-    <label class="check"><input type="checkbox" [(ngModel)]="testRun"> Import as test run</label>
     @for(connector of connectors();track connector.id) {
       <article><strong>{{connector.id}}</strong> · {{connector.kind}}
-        @if(connector.kind==='folderIntake') { <button type="button" (click)="scan(connector)" [disabled]="busy()">Scan and import approved folder</button> }
+        @if (connector.kind === 'folderIntake') {
+          <app-folder-scan [connectorId]="connector.id" (refreshed)="refreshed.emit()" />
+        }
         @if(connector.kind==='folderExport' || connector.kind==='httpDelivery') { <button type="button" (click)="deliver(connector)" [disabled]="busy() || !packetId() || !!releaseBlocker()">Queue real delivery of current approved revision</button> }
       </article>
     } @empty { <p>No connectors configured.</p> }
-    @for(item of imports();track $index) {
-      <article>
-        <strong>{{item.name}}</strong> · {{item.status}} @if (item.packetId) { · {{item.packetId}} }
-        @if (item.error) { <p>{{item.error}}</p> }
-        @if (item.file; as file) {
-          @if (file.status === 'rejected' || file.status === 'unavailable') { <p>{{file.reason}}</p> }
-          @if (file.entries.length) {
-            <ul>
-              @for (entry of file.entries; track entry.occurrence) {
-                <li>Entry {{entry.occurrence}}: {{entry.name}} · {{entry.reason || (entry.status === 'directory' ? 'Directory.' : 'Not checked.')}}</li>
-              }
-            </ul>
-          }
-        }
-      </article>
-    }
   </details>
-  <h4>Actual delivery ledger</h4>
-  @for(delivery of deliveries();track delivery.id) {
-    <article><strong>{{delivery.connectorId}}</strong> · Revision {{delivery.revision}} · {{delivery.status}} · {{delivery.attempts}} attempts
-      <p>Transport ACK: {{delivery.transportAcknowledged ? 'yes' : 'no'}} · Business receipt: {{delivery.businessStatus}} {{delivery.receiptId}}</p>
-      <code>{{delivery.contentHash}}</code>
-      @if(delivery.error) { <p>{{delivery.error}}</p> }
-      @if(delivery.status==='failed') { <button type="button" (click)="retry(delivery)" [disabled]="busy()">Retry same content and idempotency key</button> }
-      @if(delivery.transportAcknowledged && delivery.businessStatus==='pending') {
-        <p>Only record acceptance or rejection after receiving an independent business receipt.</p>
-        <label>Business receipt ID <input [(ngModel)]="receiptIds[delivery.id]" maxlength="200"></label>
-        <label>Business result <select [(ngModel)]="receiptStatuses[delivery.id]"><option value="accepted">Accepted</option><option value="rejected">Rejected</option></select></label>
-        <button type="button" (click)="receipt(delivery)" [disabled]="busy() || !receiptIds[delivery.id]">Record business receipt</button>
-      }
-    </article>
-  } @empty { <p>No actual connector deliveries.</p> }
+  <app-delivery-history [packetId]="packetId()" [revision]="revision()"
+    [refreshToken]="deliveryRefresh()" (refreshed)="refreshed.emit()" />
 </section>

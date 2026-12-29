@@ -5,18 +5,21 @@ using Microsoft.Data.Sqlite;
 
 namespace paprika;
 
-public sealed class ConnectorDeliveryStore
+public sealed partial class ConnectorDeliveryStore
 {
     private readonly Store store;
     private readonly ConnectorCatalog catalog;
     private readonly ReferenceService references;
+    private readonly TimeProvider clock;
 
     public ConnectorDeliveryStore(
         Store store,
         ConnectorCatalog catalog,
-        ReferenceService references
+        ReferenceService references,
+        TimeProvider? clock = null
     )
     {
+        this.clock = clock ?? TimeProvider.System;
         this.store = store;
         this.catalog = catalog;
         this.references = references;
@@ -24,7 +27,8 @@ public sealed class ConnectorDeliveryStore
         using var q = c.CreateCommand();
         q.CommandText =
             "CREATE TABLE IF NOT EXISTS connector_jobs(id TEXT PRIMARY KEY,connector_id TEXT NOT NULL,packet_id TEXT NOT NULL,revision INTEGER NOT NULL,json TEXT NOT NULL,payload BLOB NOT NULL,next_at TEXT NOT NULL,UNIQUE(connector_id,packet_id,revision));"
-            + "CREATE INDEX IF NOT EXISTS connector_jobs_destination ON connector_jobs(packet_id,revision,connector_id COLLATE NOCASE);";
+            + "CREATE INDEX IF NOT EXISTS connector_jobs_destination ON connector_jobs(packet_id,revision,connector_id COLLATE NOCASE);"
+            + HistorySchema;
         q.ExecuteNonQuery();
     }
 
@@ -140,7 +144,7 @@ public sealed class ConnectorDeliveryStore
             false,
             "pending",
             null,
-            DateTimeOffset.UtcNow,
+            clock.GetUtcNow(),
             null,
             packet.EffectiveWorkflow.Hash,
             actor,
@@ -152,8 +156,9 @@ public sealed class ConnectorDeliveryStore
         q.Parameters.AddWithValue("$id", id);
         q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(job, Contract.Json));
         q.Parameters.AddWithValue("$payload", payload);
-        q.Parameters.AddWithValue("$next", DateTimeOffset.UtcNow.ToString("O"));
+        q.Parameters.AddWithValue("$next", job.CreatedAt.ToString("O"));
         q.ExecuteNonQuery();
+        AppendEvent(c, tx, job, "queued", job.CreatedAt, actor, nextAttemptAt: job.CreatedAt);
         tx.Commit();
         return job;
     }
@@ -258,7 +263,7 @@ public sealed class ConnectorDeliveryStore
         q.ExecuteNonQuery();
     }
 
-    public ConnectorDelivery Retry(string id)
+    public ConnectorDelivery Retry(string id, string? actor = null)
     {
         using var c = store.Open();
         using var tx = c.BeginTransaction();
@@ -273,7 +278,9 @@ public sealed class ConnectorDeliveryStore
         if (FindDestination(c, tx, job.ConnectorId, job.PacketId, job.Revision)?.Id != job.Id)
             throw new InvalidDataException("Delivery identity does not match the ledger.");
         job = job with { Status = "queued", Error = null };
-        Write(c, tx, job, DateTimeOffset.UtcNow);
+        var now = clock.GetUtcNow();
+        Write(c, tx, job, now);
+        AppendEvent(c, tx, job, "manualRetry", now, actor, nextAttemptAt: now);
         tx.Commit();
         return job;
     }
@@ -297,18 +304,22 @@ public sealed class ConnectorDeliveryStore
         var job = Read(c, tx, id) ?? throw new KeyNotFoundException("Delivery not found.");
         if (!job.TransportAcknowledged)
             throw new InvalidOperationException("Transport has not acknowledged delivery.");
-        if (
-            job.BusinessStatus != "pending"
-            && (job.BusinessStatus != request.BusinessStatus || job.ReceiptId != request.ReceiptId)
-        )
-            throw new InvalidOperationException("Business receipt is immutable.");
+        if (job.BusinessStatus != "pending")
+        {
+            if (job.BusinessStatus != request.BusinessStatus || job.ReceiptId != request.ReceiptId)
+                throw new InvalidOperationException("Business receipt is immutable.");
+            tx.Commit();
+            return job;
+        }
         job = job with
         {
             BusinessStatus = request.BusinessStatus,
             ReceiptId = request.ReceiptId,
             ReceiptRecordedBy = actor,
         };
-        Write(c, tx, job, DateTimeOffset.UtcNow);
+        var now = clock.GetUtcNow();
+        Write(c, tx, job, now);
+        AppendEvent(c, tx, job, "receipt", now, actor);
         tx.Commit();
         return job;
     }
@@ -323,7 +334,7 @@ public sealed class ConnectorDeliveryStore
         q.Transaction = tx;
         q.CommandText =
             "SELECT id,payload FROM connector_jobs WHERE json_extract(json,'$.status')='queued' AND next_at <= $now ORDER BY rowid LIMIT 1";
-        q.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        q.Parameters.AddWithValue("$now", clock.GetUtcNow().ToString("O"));
         using var reader = q.ExecuteReader();
         if (!reader.Read())
         {
@@ -334,6 +345,7 @@ public sealed class ConnectorDeliveryStore
         var payload = (byte[])reader.GetValue(1);
         reader.Close();
         var job = Read(c, tx, id)!;
+        var startedAt = clock.GetUtcNow();
         try
         {
             var packet = Store.Read(c, tx, job.PacketId)
@@ -446,11 +458,22 @@ public sealed class ConnectorDeliveryStore
             };
         }
         ct.ThrowIfCancellationRequested();
-        Write(
+        var finishedAt = clock.GetUtcNow();
+        var retry = job.Status == "queued";
+        var delay = (int)Math.Min(60, Math.Pow(2, job.Attempts));
+        var next = finishedAt.AddSeconds(delay);
+        Write(c, tx, job, next);
+        AppendEvent(
             c,
             tx,
             job,
-            DateTimeOffset.UtcNow.AddSeconds(Math.Min(60, Math.Pow(2, job.Attempts)))
+            retry ? "retryScheduled"
+                : job.TransportAcknowledged ? "transportAck"
+                : "failed",
+            finishedAt,
+            startedAt: startedAt,
+            nextAttemptAt: retry ? next : null,
+            backoffSeconds: retry ? delay : null
         );
         tx.Commit();
         return true;

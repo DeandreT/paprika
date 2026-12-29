@@ -1,0 +1,11 @@
+:host { display: block; min-width: 0; max-width: 100%; }
+.versions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
+article, label, select { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+article { border-inline-start: 2px solid currentColor; padding-inline-start: .8rem; }
+code { white-space: normal; overflow-wrap: anywhere; }
+h5, h6 { font-size: 1rem; margin: 1rem 0 .5rem; }
+.scroll { overflow: auto; max-height: 22rem; margin-block: .75rem; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+caption { text-align: left; font-weight: bold; padding-block: .4rem; }
+th, td { text-align: left; padding: .45rem; border-bottom: 1px solid currentColor; overflow-wrap: normal; }
+.match { font-weight: bold; background: color-mix(in srgb, currentColor 9%, transparent); }

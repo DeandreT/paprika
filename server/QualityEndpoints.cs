@@ -220,6 +220,21 @@ public static class QualityEndpoints
             .WithName("ListTrainingModels")
             .Produces<TrainingModelResponse[]>();
         trainingGroup
+            .MapGet(
+                "/models/{id}/performance",
+                (string id, TrainingStore store, HttpContext context) =>
+                    Run(() =>
+                    {
+                        context.Response.Headers.CacheControl = "no-store";
+                        return Results.Ok(store.Performance(id, context.RequestAborted));
+                    })
+            )
+            .WithName("GetModelPerformance")
+            .WithSummary("Read aggregate held-out results and sampled operational outcomes")
+            .Produces<ModelPerformanceReport>()
+            .Produces<ApiError>(403)
+            .Produces<ApiError>(404);
+        trainingGroup
             .MapPost("/models", (TrainRequest request, TrainingStore store) =>
                 Run(() => Results.Ok(store.Train(request)))
             )

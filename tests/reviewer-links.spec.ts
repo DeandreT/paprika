@@ -19,14 +19,50 @@ test('queue link survives reload, split and merge close only the saved revision,
   const packet = await sample(request);
   const url = link(packet.id, packet.revision);
   const tasks = async () => (await request.get(`${operations}/tasks?packetId=${packet.id}`)).json();
+  const queue = page.getByRole('region', { name: 'Shared review operations' });
+  const entry = (revision: number) => queue.getByRole('link', {
+    name: `View review for packet ${packet.id}, revision ${revision}`, exact: true,
+  });
+  const checkQueue = async (view: 'Active' | 'History', revisions: number[], absent = false) => {
+    const selected = queue.getByRole('button', { name: new RegExp(`^${view}\\b`), pressed: true });
+    await expect(selected).toBeEnabled();
+    const status = queue.getByRole('status').filter({ hasText: /^Page / });
+    await expect(status).toHaveText(/^Page 1 · \d+ matching tasks$/);
+    const total = Number((await status.innerText()).match(/(\d+) matching tasks/)![1]);
+    const size = Number(await queue.getByLabel('Tasks per page').locator('option:checked').textContent());
+    expect(size).toBeGreaterThan(0);
+    const pages = Math.max(1, Math.ceil(total / size));
+    const remaining = new Set(revisions);
+    for (let current = 1; current <= pages; current++) {
+      if (current > 1) {
+        await queue.getByRole('button', { name: 'Next page' }).click();
+        await expect(status).toHaveText(`Page ${current} · ${total} matching tasks`);
+        await expect(selected).toBeEnabled();
+      }
+      const expectedRows = Math.min(size, total - (current - 1) * size);
+      await expect(queue.getByRole('link', { name: /^View review for packet / })).toHaveCount(expectedRows);
+      for (const revision of remaining) {
+        const row = entry(revision);
+        if (absent) {
+          await expect(row).toHaveCount(0);
+        } else if (await row.count()) {
+          await expect(row).toBeVisible();
+          await expect(row).toHaveAttribute('href', link(packet.id, revision));
+          remaining.delete(revision);
+        }
+      }
+      if (!remaining.size) return;
+    }
+    if (!absent) expect([...remaining], `Missing packet revisions in ${view}`).toEqual([]);
+  };
   await page.goto('/?queue=reviews');
-  const entry = page.getByRole('link', { name: `View review for packet ${packet.id}, revision ${packet.revision}` });
-  await expect(entry).toHaveAttribute('href', url);
+  await checkQueue('Active', [packet.revision]);
+  await expect(entry(packet.revision)).toHaveAttribute('href', url);
   const writes: string[] = [];
   page.on('request', req => {
     if (req.method() !== 'GET' && req.url().includes('/api/')) writes.push(req.method());
   });
-  await entry.click();
+  await entry(packet.revision).click();
   await expect(page.getByTestId('packet-name')).toHaveText(packet.name);
   await page.reload();
   await expect(page.getByTestId('document-card')).toHaveCount(packet.documents.length);
@@ -59,7 +95,10 @@ test('queue link survives reload, split and merge close only the saved revision,
   await expect(page.getByRole('link', { name: 'Open current review' })).toHaveCount(0);
   expect((await tasks()).map((t: { state: string }) => t.state)).toEqual(['completed', 'completed']);
   await page.getByRole('link', { name: 'Back to review queue' }).click();
-  await expect(entry).toBeVisible();
+  const completed = [packet.revision, saved.revision];
+  await checkQueue('Active', completed, true);
+  await queue.getByRole('button', { name: /^History\b/ }).click();
+  await checkQueue('History', completed);
 
   // A separate, deliberate correction must invalidate approval and close its own claim.
   const approvedRevision = saved.revision + 1;

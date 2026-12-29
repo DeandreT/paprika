@@ -1,0 +1,103 @@
+<details (toggle)="toggle($event)">
+  <summary>Model performance</summary>
+  @if (open) {
+    <p>Compare retained text classifiers. These observations measure page types, not document boundaries, fields or future results.</p>
+    @if (!models.length) { <p>No retained models. Train a model to collect held-out results.</p> }
+    @else {
+      <div class="versions">
+        <label>Model version
+          <select [ngModel]="primary" (ngModelChange)="primary = $event; load()">
+            <option value="">Choose a model</option>
+            @for (m of models; track m.id) { <option [value]="m.id">{{m.name}} · {{m.id}}</option> }
+          </select>
+        </label>
+        <label>Compare with
+          <select [ngModel]="comparison" (ngModelChange)="comparison = $event; load()" [disabled]="!primary">
+            <option value="">No comparison</option>
+            @for (m of models; track m.id) { @if (m.id !== primary) { <option [value]="m.id">{{m.name}} · {{m.id}}</option> } }
+          </select>
+        </label>
+      </div>
+      <button type="button" (click)="load()" [disabled]="!primary || loading()">Refresh results</button>
+    }
+    @if (loading()) { <p role="status">Loading model performance…</p> }
+    @if (error()) { <p role="alert">{{error()}}</p> }
+    @if (reports().length === 2) {
+      @let a = reports()[0]; @let b = reports()[1];
+      @if (a.hash === b.hash) { <p>Same artifact, distinct model records. Operational samples are separate.</p> }
+      @if (!a.datasetSnapshotHash || a.datasetSnapshotHash !== b.datasetSnapshotHash || !a.heldOut || !b.heldOut || a.heldOut.total !== b.heldOut.total || a.synthetic !== b.synthetic) {
+        <p><strong>Different or unverified cohorts.</strong> Do not interpret a difference as improvement.</p>
+      }
+      @if (a.evaluation.threshold !== b.evaluation.threshold) { <p><strong>Different thresholds.</strong> Eligible samples may differ.</p> }
+      <p>These are separate observations, not a paired test. Workflows, review policies and traffic may differ.</p>
+    }
+    <div class="versions">
+      @for (r of reports(); track r.id; let i = $index) {
+        <article>
+          <h5>{{i === 0 ? 'Selected model' : 'Comparison model'}} · {{r.createdAt | date:'medium'}}</h5>
+          <p>Version <code>{{r.id}}</code><br>Artifact <code>{{r.hash}}</code></p>
+          <p>{{r.synthetic ? 'Synthetic data included' : 'Declared real data'}} · {{r.trainingExamples}} training examples</p>
+          <p>Dataset snapshot: <code>{{r.datasetSnapshotHash || 'Unavailable'}}</code></p>
+          <h6>Held-out evaluation</h6>
+          @let e = r.evaluation;
+          <p>Score threshold: {{e.threshold}}. Unknown predictions never qualify for routing.</p>
+          @if (r.needsReevaluation) {
+            <p><strong>Legacy evaluation may count unknown predictions.</strong> Retrain for routing evidence.</p>
+          }
+          @if (r.heldOut; as h) {
+            <p>All held-out accuracy: <strong>{{rate(h.correct, h.total)}}</strong></p>
+            <p>Eligible held-out pages: <strong>{{rate(e.examples, h.total)}}</strong></p>
+          } @else {
+            <p>Full held-out sample, eligibility percentage and type breakdown unavailable for this version. Train a new model to record them.</p>
+          }
+          <p>{{r.needsReevaluation ? 'Historical sample' : 'Eligible sample'}} accuracy:&nbsp;@if (e.accuracy !== null && e.examples > 0) { <strong>{{e.accuracy | percent:'1.0-1'}} ({{e.correct}}/{{e.examples}})</strong> }
+            @else { Unavailable ({{e.examples}} evaluated) }
+          </p>
+          @if (e.errorUpperBound !== null) { <p>95% error upper bound for this sample: {{e.errorUpperBound | percent:'1.1-1'}}</p> }
+          @if (e.examples < 30) { <p><strong>Small sample:</strong> fewer than 30 evaluated pages. Rates can vary widely.</p> }
+          @if (r.heldOut; as h) {
+            @if (h.total > 0) {
+              <div class="scroll" role="region" aria-label="Per-type results" tabindex="0">
+                <table>
+                  <caption>All held-out pages by type</caption>
+                  <thead><tr><th scope="col">Type</th><th scope="col">Accuracy by actual type (recall)</th><th scope="col">Precision by predicted type</th></tr></thead>
+                  <tbody>@for (row of r.rows; track row.label) {
+                    <tr><th scope="row">{{row.label}}</th><td>{{rate(row.correct, row.actual)}}</td><td>{{rate(row.correct, row.predicted)}}</td></tr>
+                  }</tbody>
+                </table>
+              </div>
+              <div class="scroll" role="region" aria-label="Confusion matrix" tabindex="0">
+                @if (r.rows.length <= 16) {
+                  <table>
+                    <caption>Confusion matrix · all held-out pages</caption>
+                    <thead><tr><th scope="col">Actual ↓ / Predicted →</th>@for (column of r.rows; track column.label) { <th scope="col">{{column.label}}</th> }</tr></thead>
+                    <tbody>@for (row of r.rows; track row.label) {
+                      <tr><th scope="row">{{row.label}}</th>@for (column of r.rows; track column.label) { <td [class.match]="row.label === column.label">{{row.cells.get(column.label) ?? 0}}</td> }</tr>
+                    }</tbody>
+                  </table>
+                } @else {
+                  <table>
+                    <caption>Confusion matrix · observed pairs only, all other counts zero</caption>
+                    <thead><tr><th scope="col">Actual</th><th scope="col">Predicted</th><th scope="col">Pages</th></tr></thead>
+                    <tbody>@for (cell of h.cells; track $index) { <tr><td>{{cell.actual}}</td><td>{{cell.predicted}}</td><td>{{cell.count}}</td></tr> }</tbody>
+                  </table>
+                }
+              </div>
+            } @else { <p>No independent held-out pages. Add more distinct labeled examples.</p> }
+          }
+          <h6>Operational outcomes</h6>
+          @let o = r.outcomes;
+          <p>{{o.attributedRuns}} verified runs. {{o.truncated ? 'Capped sample: only the latest ' + o.sampleLimit + ' packet records checked.' : 'Retained packet records only.'}}</p>
+          <p>Automatic routes / verified automation-enabled decisions: <strong>{{rate(o.automaticRoutes, o.automationEnabled)}}</strong></p>
+          <p>Automation disabled: {{o.manualOnly}}. Unverified decisions: {{o.missingRoutes}}.</p>
+          <p>Type corrections / human-reviewed pages: <strong>{{rate(o.correctedPages, o.reviewedPages)}}</strong></p>
+          @if ((o.reviewedPages > 0 && o.reviewedPages < 30) || (o.automationEnabled > 0 && o.automationEnabled < 30)) {
+            <p>Small operational sample. Check the counts before comparing rates.</p>
+          }
+          <p>Counts each page with a saved type change once per run. Review activity is not accuracy.</p>
+          <p>Excluded: {{o.syntheticRuns}} test, demo or synthetic evaluation runs; {{o.unverifiedRuns}} unfinished or unverifiable runs. Incomplete review histories: {{o.incompleteReviews}}.</p>
+        </article>
+      }
+    </div>
+  }
+</details>

@@ -1,0 +1,9 @@
+:host { display: block; min-width: 0; overflow-wrap: anywhere; }
+article { padding: .8rem; margin-block: .6rem; border: 1px solid var(--border, #aaa); border-radius: .5rem; }
+label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; margin-block: .6rem; }
+input, select, button { font: inherit; max-width: 100%; box-sizing: border-box; padding: .55rem; }
+button { cursor: pointer; margin-block: .35rem; white-space: normal; }
+button:disabled { cursor: default; opacity: .6; }
+code { display: block; font-size: .8rem; }
+ol { list-style: none; padding: 0; }
+li { padding: .65rem; margin-block: .5rem; border-inline-start: .2rem solid var(--border, #aaa); }

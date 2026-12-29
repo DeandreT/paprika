@@ -5,10 +5,11 @@ import { JsonPipe, PercentPipe } from "@angular/common";
 import { firstValueFrom, Subscription } from "rxjs";
 import { apiError } from "./workflow-store";
 import { CandidateReviewComponent } from "./candidate-review";
+import { ModelPerformanceComponent } from "./model-performance";
 
 export interface TrainingDataset { id: string; name: string }
 interface ExampleSummary { id: string; label: string; synthetic: boolean }
-interface Model { id: string; name: string; hash: string; approved: boolean; artifact: { dataset?: TrainingDataset | null; synthetic: boolean; trainingExamples: number; evaluation: { status: string; examples: number; accuracy: number | null; errorUpperBound: number | null; threshold: number } } }
+interface Model { id: string; name: string; hash: string; approved: boolean; artifact: { dataset?: TrainingDataset | null; labels: string[]; synthetic: boolean; trainingExamples: number; evaluation: { status: string; examples: number; accuracy: number | null; errorUpperBound: number | null; threshold: number; routableOnly?: boolean } } }
 interface Qa { id: string; packetRevision: number; revision: number; status: string; primaryActor: string; reviewer: string | null; verdict: string | null; note: string | null; snapshot: unknown }
 interface Quality { decision: { autoApprove: boolean; sampled: boolean; revision: number; items: { scope: string; id: string; reason: string }[] } | null; tasks: Qa[] }
 interface Draft { kind: string; id: string; version: number; revision: number; status: string; name: string; workflow?: { capabilities?: Record<string, unknown>; [key: string]: unknown }; [key: string]: unknown }
@@ -25,7 +26,7 @@ function reviewDatasetFor(draft: Draft | undefined): string | null {
 }
 
 @Component({
-  selector: "app-quality-panel", standalone: true, imports: [FormsModule, JsonPipe, PercentPipe, CandidateReviewComponent],
+  selector: "app-quality-panel", standalone: true, imports: [FormsModule, JsonPipe, PercentPipe, CandidateReviewComponent, ModelPerformanceComponent],
   template: `
   <details (toggle)="opened($event)"><summary>Quality, independent QA and trained text models</summary>
     <p>Scores are not measured accuracy. Manual approval is the default. Synthetic models cannot approve operational packets.</p>
@@ -99,6 +100,7 @@ function reviewDatasetFor(draft: Draft | undefined): string | null {
         <p>Training includes manual examples and accepted or corrected teacher labels. Teacher-linked source groups do not count toward held-out accuracy. Small datasets can train without an evaluation.</p>
       </fieldset>
     } @else { <p>Choose a training dataset to list or import examples and train a model.</p> }
+    <app-model-performance [models]="models()" (denied)="performanceDenied()" />
     <h4>Trained artifacts from all datasets</h4>
     @for (model of models(); track model.id) {
       <section><strong>{{model.name}}</strong> <code>{{model.id}}</code>
@@ -107,10 +109,11 @@ function reviewDatasetFor(draft: Draft | undefined): string | null {
         } @else {
           <p>Dataset at training: <strong>Legacy</strong> · <code>default</code> (historical artifact)</p>
         }
-        <p>{{model.artifact.synthetic ? 'Synthetic training' : 'Real-data training'}}; {{model.artifact.trainingExamples}} training examples; evaluation: {{model.artifact.evaluation.status}}, {{model.artifact.evaluation.examples}} threshold-qualified held-out examples.</p>
+        @let legacy = model.artifact.labels.includes('unknown') && !model.artifact.evaluation.routableOnly;
+        <p>{{model.artifact.synthetic ? 'Synthetic training' : 'Real-data training'}}; {{model.artifact.trainingExamples}} training examples; evaluation: {{model.artifact.evaluation.status}}, {{model.artifact.evaluation.examples}} {{legacy ? 'historical held-out examples (may include unknown predictions; retrain before automation)' : 'threshold-qualified held-out examples'}}.</p>
         @if (model.artifact.evaluation.accuracy !== null) { <p>Held-out accuracy: {{model.artifact.evaluation.accuracy | percent:'1.1-1'}}; 95% error upper bound: {{model.artifact.evaluation.errorUpperBound | percent:'1.1-1'}}.</p> }
         <p>{{model.approved ? 'Approved artifact' : 'Not approved'}}</p>
-        <button type="button" (click)="approve(model)" [disabled]="busy() || model.approved || model.artifact.synthetic || model.artifact.evaluation.status !== 'held-out'">Approve real evaluated artifact</button>
+        <button type="button" (click)="approve(model)" [disabled]="busy() || model.approved || model.artifact.synthetic || legacy || model.artifact.evaluation.status !== 'held-out'">Approve real evaluated artifact</button>
       </section>
     }
     <h4>Configure a saved workflow draft</h4>
@@ -221,6 +224,10 @@ export class QualityPanelComponent implements OnChanges, OnDestroy {
   }
   private accessDenied(error: unknown) {
     return error instanceof HttpErrorResponse && (error.status === 401 || error.status === 403);
+  }
+  performanceDenied() {
+    this.clearAdminData();
+    this.error.set("Administrator access is required. Refresh quality and models after signing in.");
   }
   private clearAdminData() {
     this.adminAvailable.set(false);

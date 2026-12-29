@@ -263,7 +263,16 @@ test('shared Guided field corrections claim each revision and retain the second 
       await route.fulfill({ response, json: { ...session, mode: 'shared' } });
     });
   }
-  const packet = await makePacket(request, false, !!admin);
+  try {
+    await exerciseClaimRace(page, request, operations, !!admin);
+  } finally {
+    // Approval can trigger a session refresh after the export link appears.
+    if (!admin) await page.unrouteAll({ behavior: 'wait' });
+  }
+});
+
+async function exerciseClaimRace(page: Page, request: APIRequestContext, operations: string, admin: boolean) {
+  const packet = await makePacket(request, false, admin);
   await openGuidedReview(page, packet);
   const corrections: number[] = [];
   page.on('request', r => {
@@ -316,7 +325,7 @@ test('shared Guided field corrections claim each revision and retain the second 
   await page.getByTestId('finish-classification-review').click();
   await page.getByTestId('guided-approve').click();
   await expect(page.getByTestId('guided-export')).toHaveAttribute('href', `/api/packets/${packet.id}/export?revision=${packet.revision + 3}`);
-});
+}
 
 function reference(page: SourcePage, text: string) {
   const offset = page.text.indexOf(text);

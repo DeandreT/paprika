@@ -84,6 +84,28 @@ Use **New version** or **Clone** to create an editable draft. The copy keeps the
 
 Set mode, threshold, sampling, evaluation and reviewer controls on the saved draft. JSON editing is optional; publish from the workflow manager.
 
+## Compare model performance
+
+Under **Platform tools → Quality and training**, expand **Model performance**. Choose a retained model version, then optionally **Compare with** a second version. **Refresh results** reloads operational evidence. Local mode uses the local administrator; shared mode requires administrator access. Viewing a report does not upload documents, contact a provider, train, approve or publish anything.
+
+### Held-out evaluation
+
+New fits retain counts from the same independent held-out representatives and predictions used during training. Each representative counts once. Related withheld pages, duplicates and teacher-linked examples do not supply extra votes. Read the two samples separately:
+
+- **All held-out accuracy** is exact type matches / all held-out pages, including `unknown`. In the confusion matrix, rows are actual labels and columns are predictions. The diagonal counts matches. Per-type recall is matches / actual pages of that type; precision is matches / predictions of that type. For more than 16 types, the table lists only observed pairs.
+- **Eligible held-out pages** is known predictions meeting the evaluated threshold / all held-out pages. It measures page coverage, not packet approval. Eligible accuracy and the Wilson error bound use only that subset. For example, if none of six predictions qualifies, coverage is 0/6 and eligible accuracy is unavailable, not 0%.
+
+An empty denominator has no rate. Fewer than 30 evaluated pages triggers a caution, not a new approval rule. Inspect individual type counts even for a large sample. Synthetic data, changed thresholds and different or missing dataset snapshots limit comparisons. The two reports are not a paired experiment or a forecast. Historical versions show their recorded evaluation only when detailed counts are absent. Paprika never reconstructs them from a changed dataset. Legacy evaluations that may count `unknown` require retraining for automation.
+
+### Operational outcomes
+
+Each report checks up to the last 50 packet records inserted for that model ID, before exclusions. Runs count separately, including reprocessing. Archived and purged packets contribute no outcomes. Test/demo ancestry and synthetic evaluation policies are excluded. Missing, cyclic or unresolved ancestry beyond 32 records, unfinished runs, ambiguous original snapshots and missing or mismatched checkpoints cannot establish model attribution. The original completed snapshot must match the model ID and hash and every saved page prediction. A synthetic-trained model is identified separately from whether the packet was a test.
+
+- **Automatic routes** counts original automatic decisions / verified routing decisions where automation was enabled. Disabled policies and missing decisions are separate. Later approvals and QA reopens do not change the original route.
+- **Type corrections** counts distinct pages whose assigned document type changed during a saved human review / distinct pages in those human-reviewed packets, once per run. A human approval with unchanged types adds reviewed pages but no corrections. Repeated edits count once. Regrouping without a type change, field edits, automatic approvals and QA verdicts are not type corrections. A missing before/after revision, missing human attribution or more than 20 review actions excludes the packet from this rate. Review activity is not independent ground truth.
+
+`GET /api/training/models/{id}/performance` returns aggregate counts, version and cohort identifiers, type labels and evaluation metadata, never documents, token weights, field values or reviewer identities. `heldOut: null` means unavailable; `heldOut.total: 0` means the fit had no held-out pages. Each sparse `cells` entry contains `actual`, `predicted`, `count` and the `eligible` subset. `outcomes` is computed from retained evidence at read time. Identical artifact hashes can belong to different model records; their runs are not pooled.
+
 ## Independent QA
 
 Sampling hashes the configured seed, workflow hash and packet ID into a stable uniform fraction. It is independent of classification confidence and review routing. Each sampled approved revision has a separate immutable packet snapshot and revision-checked QA result. Default policy prohibits the primary reviewer from completing their own QA task. Automated primary actor is `automation`.
@@ -94,7 +116,7 @@ Routing results can be recomputed for the same processing revision; QA snapshots
 
 ## Storage and retention
 
-Owned tables in `jobs.sqlite`: `quality_decisions`, `quality_qa`, `training_datasets`, `training_examples`, `training_models`, `training_predictions`. `QualityRetentionParticipant` registers them for retention. Packet-bound routing/QA/checkpoints and untrained examples can be purged transactionally. If retained models coexist with examples linked to a packet, physical purge is conservatively blocked: trained token weights and frozen model snapshots require privacy review, not merely deleting original text. Global models/examples without packet links remain separate explicitly managed records. No background deletion is enabled.
+Owned tables in `jobs.sqlite`: `quality_decisions`, `quality_qa`, `training_datasets`, `training_examples`, `training_models`, `training_model_performance`, `training_predictions`. New held-out aggregates are stored with their model ID and hash in the training transaction, outside the frozen payload. No artifact or workflow hash changes are required. `QualityRetentionParticipant` registers them for retention. Packet-bound routing/QA/checkpoints and untrained examples can be purged transactionally. If retained models coexist with examples linked to a packet, physical purge is conservatively blocked: trained token weights and frozen model snapshots require privacy review, not merely deleting original text. Global models/examples without packet links remain separate explicitly managed records. No background deletion is enabled.
 
 ## Integration
 

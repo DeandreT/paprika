@@ -71,10 +71,23 @@ jobs:
           paprika__Mode: Simulation
           paprika__Operations__Mode: local
         run: |
+          set -euo pipefail
           data=$(mktemp -d)
-          paprika__DataDirectory="$data" dotnet "$RUNNER_TEMP/app/paprika.Api.dll" --contentRoot "$RUNNER_TEMP/app" &
+          cleanup() {
+            if [[ -n ${api:-} ]]; then
+              kill "$api" 2>/dev/null || true
+              wait "$api" || true
+            fi
+            rm -rf "$data"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' INT TERM
+          mkdir "$data/inbox" "$data/outbox"
+          env HOME="$data" paprika__DataDirectory="$data/packets" paprika__Hosting__Url="$PAPRIKA_TEST_URL" \
+            paprika__Connectors__sample-inbox__Kind=folderIntake "paprika__Connectors__sample-inbox__Root=$data/inbox" \
+            paprika__Connectors__sample-outbox__Kind=folderExport "paprika__Connectors__sample-outbox__Root=$data/outbox" \
+            dotnet "$RUNNER_TEMP/app/paprika.Api.dll" --contentRoot "$RUNNER_TEMP/app" &
           api=$!
-          trap 'kill "$api" 2>/dev/null || true; wait "$api" || true; rm -rf "$data"' EXIT
           curl -fsS --retry 60 --retry-connrefused --retry-delay 1 --retry-max-time 60 \
             --max-time 3 "$PAPRIKA_TEST_URL/health/ready"
           kill -0 "$api"
@@ -82,6 +95,16 @@ jobs:
           bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts \
             classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts workflow-ui.spec.ts \
             platform-operations.spec.ts platform-reference.spec.ts hosting.spec.ts openapi.spec.ts
+
+          # A passing Playwright run alone can hide skipped or missing operator scenarios.
+          specs=(folder-scan.spec.ts delivery-history.spec.ts operations-worklist.spec.ts model-performance.spec.ts platform-quality.spec.ts)
+          PAPRIKA_TEST_FOLDER_INBOX="$data/inbox" PLAYWRIGHT_JSON_OUTPUT_FILE="$data/operators.json" \
+            bun run test "${specs[@]}" --forbid-only --reporter=list,json
+          jq -e --args '
+            .stats.skipped == 0 and .stats.unexpected == 0 and .stats.flaky == 0 and
+            ([.suites[] | recurse(.suites[]?) | .specs[] |
+              select(.ok and ([.tests[].results[].status] == ["passed"])) | .file] | unique) == ($ARGS.positional | sort)
+          ' "${specs[@]}" < "$data/operators.json"
       - name: Check consecutive field corrections with two signed-in users
         working-directory: tests
         timeout-minutes: 4

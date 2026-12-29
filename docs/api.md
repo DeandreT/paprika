@@ -34,6 +34,17 @@ For an accepted request, reusing its key with the same names, bytes, order and w
 
 Each review page and approved manifest page retains `sourceId`, `sourceName` and one-based `pageNumber` within the reviewable source. `origin.originalPageNumber` gives the page in a native PDF or image, including an archive member. `origin.renderedPageNumber` gives the page in an Office render, within the individual worksheet for spreadsheets. Office documents do not have a separate native PDF page number. The approved manifest lists original attachments and source hashes so a page can be traced even after it is regrouped.
 
+## Operator worklist
+
+Use `GET /api/operations-platform/worklist?view=active&sort=priority&page=1&pageSize=20` for a page of tasks visible to the signed-in user. Views: `active`, `history`, `mine`, `available`, `overdue`, `clarification`. Filter by `workflow`, `documentType` or `owner`, or sort by `deadline`. Use `items`, `total`, `counts` and the returned filter choices to build a [team worklist](operations-platform.md). Listing tasks does not claim them.
+
+## Connector operations
+
+Use `GET /api/connectors/` for configured IDs. Supply IDs, never paths or destinations. In shared mode, use an administrator for scan and ledger operations. Send `X-paprika: 1` on writes.
+
+- `GET /api/connectors/{id}/folder-scan?page=1&errorsOnly=false` reads a page of up to 50 outcomes. `POST` to the same path with `{action, scanId, generation, selection?}`. Use `start` to list files with an optional workflow selection. Omit the selection for `next` (process a batch), `retryUnavailable` or `finish` (discard remaining work and individual results, retaining counts). Echo the current scan ID and generation (initially `null` and `0`). Even a read can return `409` while another operation holds the scan lock. After a conflict or lost response, wait and reload before acting. If `blockedReason` reports an unavailable or changed root, only counts and scan tokens remain visible. Restore the original root to resume, or explicitly `finish` with the current tokens. See [folder scans](folder-scans.md). The one-shot `POST /api/connectors/{id}/import` remains available.
+- `GET /api/connectors/deliveries?packetId=...` lists delivery jobs. For one job, `GET /api/connectors/deliveries/{id}/history?limit=25` returns `delivery`, newest-first `events`, `nextBefore`, `legacy` and `nextAttemptAt`. Use `limit` from 1 to 100. Pass `nextBefore` as the exclusive `before` sequence for older events; stop when null. Do not infer business acceptance from a transport acknowledgement. See [delivery event types and legacy history](delivery-history.md#reading-history-by-api) and [queueing, retries and receipts](connectors-platform.md#actual-delivery-and-receipts).
+
 ## Local page-type classifier datasets
 
 Training administration requires administrator access in shared mode. Use `GET /api/training/datasets` to list `{id, name}` pairs. Create a collection with `POST /api/training/datasets` and `{"name":"Synthetic invoices"}`. Use its returned **ID**, not the display name, in subsequent URLs.
@@ -50,6 +61,7 @@ Training administration requires administrator access in shared mode. Use `GET /
 | Save a batch of candidate decisions | `POST /api/training/datasets/{datasetId}/candidates/review` | `{"decisions":[{"id":"<candidate-id>","version":"<from GET>","decision":"accepted","label":"invoice"}]}` |
 | Download reviewed examples, including training text | `GET /api/training/datasets/{datasetId}/export` | JSON attachment, [format and split rules](quality-platform.md#portable-reviewed-label-export) |
 | List retained models across datasets | `GET /api/training/models` | |
+| Read one model's evaluation, held-out counts when available and observed outcomes | `GET /api/training/models/{id}/performance` | Use the retained model ID, not the dataset ID. |
 
 The dataset ID belongs in the URL. A `datasetId` query parameter, a conflicting ID in an import/train request, or an unknown target fails the request. Omit the dataset path **only** for the original `GET/POST /api/training/examples` and `POST /api/training/models` compatibility operations: these always target the collection with ID `default` (display name **Legacy**). An import into another dataset never becomes a legacy example.
 

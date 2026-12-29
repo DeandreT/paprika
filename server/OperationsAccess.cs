@@ -319,18 +319,22 @@ public static class OperationsPlatformRegistration
                     }
                     if (access.Shared && !read && permission.RequireClaim)
                     {
-                        operations.Tasks(identity);
                         using var connection = store.Open();
                         using var transaction = connection.BeginTransaction(deferred: false);
-                        if (
-                            operations.ValidateMutation(
-                                connection,
-                                transaction,
-                                target,
-                                identity.Name
-                            ) is
-                            { } error
-                        )
+                        operations.Synchronize(
+                            connection,
+                            transaction,
+                            DateTimeOffset.UtcNow,
+                            target.Id
+                        );
+                        var error = operations.ValidateMutation(
+                            connection,
+                            transaction,
+                            target,
+                            identity.Name
+                        );
+                        transaction.Commit();
+                        if (error is not null)
                         {
                             context.Response.StatusCode = 409;
                             await context.Response.WriteAsJsonAsync(new ApiError(error));

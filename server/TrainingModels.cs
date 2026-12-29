@@ -124,6 +124,13 @@ public static partial class TrainingClassifier
         IReadOnlyCollection<TrainingExample> examples,
         double threshold,
         IReadOnlyCollection<TrainingExample> reviewedTeacherExamples
+    ) => FitWithPerformance(examples, threshold, reviewedTeacherExamples, out _);
+
+    internal static TrainingArtifact FitWithPerformance(
+        IReadOnlyCollection<TrainingExample> examples,
+        double threshold,
+        IReadOnlyCollection<TrainingExample> reviewedTeacherExamples,
+        out ModelHeldOut performance
     )
     {
         if (examples.Count + reviewedTeacherExamples.Count < 2)
@@ -190,8 +197,12 @@ public static partial class TrainingClassifier
             evaluation,
             DatasetHash(split)
         );
-        var evaluated = heldout
+        // Share predictions, not the release gate: reporting never determines approval.
+        var predictions = heldout
             .Select(e => (Example: e, Prediction: Predict(artifact, e.Text)))
+            .ToArray();
+        performance = ModelHeldOut.Measure(predictions, threshold);
+        var evaluated = predictions
             .Where(x => Routable(x.Prediction.Label, x.Prediction.Score, threshold))
             .ToArray();
         if (evaluated.Length == 0)

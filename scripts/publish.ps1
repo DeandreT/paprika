@@ -43,7 +43,7 @@ try {
     Copy-Item -LiteralPath "$root/docs/packaging.md" -Destination "$stage/packaging.md"
     Copy-Item -LiteralPath "$root/docs/wolverine.md" -Destination "$stage/wolverine.md"
     Copy-Item -LiteralPath "$root/docs/workflows.md" -Destination "$stage/workflows.md"
-    foreach ($name in @('storage.md', 'recovery.md', 'platform-contract.md', 'platform-verification.md', 'quality-platform.md', 'connectors-platform.md', 'operations-platform.md', 'extraction-platform.md', 'flows-platform.md', 'office-intake.md', 'providers.md', 'tesseract-ocr.md', 'claude.md', 'jev-image.md')) {
+    foreach ($name in @('storage.md', 'recovery.md', 'platform-contract.md', 'platform-verification.md', 'quality-platform.md', 'connectors-platform.md', 'folder-scans.md', 'delivery-history.md', 'api.md', 'operations-platform.md', 'extraction-platform.md', 'flows-platform.md', 'office-intake.md', 'providers.md', 'tesseract-ocr.md', 'claude.md', 'jev-image.md')) {
         Copy-Item -LiteralPath "$root/docs/$name" -Destination (Join-Path $stage $name)
     }
     foreach ($file in @('paprika.Api.dll', 'paprika.Api.runtimeconfig.json', 'wwwroot/index.html', 'wwwroot/assets/pdf.worker.min.mjs')) {

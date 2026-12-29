@@ -38,6 +38,12 @@ public sealed class TrainingStore
                 id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(dataset_id,id)
             );
             CREATE TABLE IF NOT EXISTS training_models(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS training_model_performance(
+                model_id TEXT PRIMARY KEY, model_hash TEXT NOT NULL, json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS packets_training_model
+                ON packets(json_extract(json,'$.workflow.capabilities.training.id'))
+                WHERE json_extract(json,'$.workflow.capabilities.training.id') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS training_predictions(
                 packet_id TEXT NOT NULL,page_id TEXT NOT NULL,model_hash TEXT NOT NULL,
                 json TEXT NOT NULL,PRIMARY KEY(packet_id,page_id,model_hash)
@@ -335,7 +341,12 @@ public sealed class TrainingStore
         var examples = ReadExamples(c, tx, datasetId);
         var reviewed = TeacherCandidates.Reviewed(c, tx, datasetId);
         var teachers = reviewed.Select(TeacherCandidates.Example).ToArray();
-        var artifact = TrainingClassifier.Fit(examples, request.Threshold, teachers) with
+        var artifact = TrainingClassifier.FitWithPerformance(
+            examples,
+            request.Threshold,
+            teachers,
+            out var performance
+        ) with
         {
             Dataset = dataset,
             DatasetSnapshotHash =
@@ -360,6 +371,11 @@ public sealed class TrainingStore
         q.Parameters.AddWithValue("$id", model.Id);
         q.Parameters.AddWithValue("$json", JsonSerializer.Serialize(model, Contract.Json));
         q.ExecuteNonQuery();
+        q.CommandText =
+            "INSERT INTO training_model_performance(model_id,model_hash,json) VALUES($id,$hash,$json)";
+        q.Parameters.AddWithValue("$hash", model.Hash);
+        q.Parameters["$json"].Value = JsonSerializer.Serialize(performance, Contract.Json);
+        q.ExecuteNonQuery();
         TeacherCandidates.RecordModelSources(c, tx, model.Id, reviewed);
         tx.Commit();
         return model;
@@ -374,6 +390,11 @@ public sealed class TrainingStore
         stream.FlushFinalBlock();
         return Convert.ToHexStringLower(hash.Hash!);
     }
+
+    public ModelPerformanceReport Performance(
+        string id,
+        CancellationToken cancellation = default
+    ) => ModelPerformance.Read(store, id, cancellation);
 
     public TrainingModelResponse[] Models()
     {
