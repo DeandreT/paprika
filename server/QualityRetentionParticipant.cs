@@ -12,6 +12,7 @@ public sealed class QualityRetentionParticipant : IOperationsRetentionParticipan
             "training_datasets",
             "training_examples",
             "training_models",
+            "training_model_performance",
             "training_predictions",
         ];
 
