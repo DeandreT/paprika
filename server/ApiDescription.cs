@@ -215,6 +215,24 @@ public static class ApiDescription
                                 "Shared mode requires an authenticated configured identity.",
                         }
                     );
+                    if (
+                        context
+                            .Description.ActionDescriptor.EndpointMetadata.OfType<ProcessorPermission>()
+                            .Any()
+                    )
+                    {
+                        operation.Description =
+                            "Disabled by default. Requires shared mode, an enabled processor client and Authorization: Processor followed by its token. Access is limited to the client's workflows and its own submissions.";
+                        operation.Responses["401"] = new OpenApiResponse
+                        {
+                            Description = "Missing or invalid processor authorization.",
+                        };
+                        operation.Responses["404"] = new OpenApiResponse
+                        {
+                            Description =
+                                "Processor disabled or the requested resource is unavailable to this client.",
+                        };
+                    }
                     var method = context.Description.HttpMethod;
                     if (method is "POST" or "PUT")
                     {
@@ -235,31 +253,34 @@ public static class ApiDescription
                             }
                         );
                     }
-                    if (operation.OperationId == "UploadPacket")
+                    if (operation.OperationId is "UploadPacket" or "SubmitProcessorPacket")
                     {
+                        var processor = operation.OperationId == "SubmitProcessorPacket";
                         operation.Parameters ??= [];
                         operation.Parameters.Add(
                             new OpenApiParameter
                             {
                                 Name = "Idempotency-Key",
                                 In = ParameterLocation.Header,
-                                Required = false,
-                                Description =
-                                    "Optional case-sensitive retry key. Same key and ordered content returns the accepted packet; different content returns 409. Without a key uploads create independent packets.",
+                                Required = processor,
+                                Description = processor
+                                    ? "Unique case-sensitive occurrence key within this client. Retry with identical originals, context and workflow."
+                                    : "Optional case-sensitive retry key. Same key and ordered content returns the accepted packet; different content returns 409. Without a key uploads create independent packets.",
                                 Schema = new OpenApiSchema
                                 {
                                     Type = JsonSchemaType.String,
                                     MinLength = 1,
                                     MaxLength = 128,
-                                    Pattern = "^[ -~]+$",
+                                    Pattern = processor ? "^(?!.*,)[!-~]+$" : "^[ -~]+$",
                                 },
                             }
                         );
                         operation.RequestBody = new OpenApiRequestBody
                         {
                             Required = true,
-                            Description =
-                                "Send 1–50 PDF, PNG, JPEG, ZIP, DOCX or XLSX attachments, with at most 25 MiB of original bytes and 250 reviewable pages. Office files require configured LibreOffice. Omit workflowId/workflowVersion to select the published default. Draft previews require testRun=true and workflowRevision. Simulation uses local text extraction and literal keyword rules; live requires the supported provider profile. Idempotent replay retains its original snapshot before checking the current default or readiness.",
+                            Description = processor
+                                ? "Use Authorization: Processor with a configured machine token. Send ordered files with a published workflow ID and version. Optional opaque context is limited to 2048 UTF-8 bytes."
+                                : "Send 1–50 PDF, PNG, JPEG, ZIP, DOCX or XLSX attachments, with at most 25 MiB of original bytes and 250 reviewable pages. Office files require configured LibreOffice. Omit workflowId/workflowVersion to select the published default. Draft previews require testRun=true and workflowRevision. Simulation uses local text extraction and literal keyword rules; live requires the supported provider profile. Idempotent replay retains its original snapshot before checking the current default or readiness.",
                             Content = new Dictionary<string, OpenApiMediaType>
                             {
                                 ["multipart/form-data"] = new()
@@ -308,9 +329,27 @@ public static class ApiDescription
                                 },
                             },
                         };
+                        if (processor)
+                        {
+                            var schema = (OpenApiSchema)
+                                operation.RequestBody.Content!["multipart/form-data"].Schema!;
+                            schema.Required!.UnionWith(["workflowId", "workflowVersion"]);
+                            schema.Properties!.Remove("workflowRevision");
+                            schema.Properties.Remove("testRun");
+                            schema.Properties["context"] = new OpenApiSchema
+                            {
+                                Type = JsonSchemaType.String,
+                                MinLength = 1,
+                                MaxLength = 2048,
+                            };
+                        }
                     }
                     if (
-                        operation.OperationId is "GetSource" or "ExportPacket" or "DownloadDocument"
+                        operation.OperationId
+                        is "GetSource"
+                            or "ExportPacket"
+                            or "DownloadDocument"
+                            or "GetProcessorDocument"
                     )
                     {
                         foreach (
@@ -319,7 +358,10 @@ public static class ApiDescription
                         {
                             string[] contentTypes =
                                 operation.OperationId == "ExportPacket" ? ["application/zip"]
-                                : operation.OperationId == "DownloadDocument" ? ["application/pdf"]
+                                : operation.OperationId
+                                    is "DownloadDocument"
+                                        or "GetProcessorDocument"
+                                    ? ["application/pdf"]
                                 : ["application/pdf", "image/png", "image/jpeg"];
                             ((OpenApiResponse)response.Value).Content = contentTypes.ToDictionary(
                                 type => type,

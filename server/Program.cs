@@ -15,6 +15,8 @@ builder.Services.Configure<FormOptions>(o =>
 builder.Services.AddSingleton<Store>();
 builder.Services.AddSingleton<IPacketOfficeRenderer, LibreOfficePacketRenderer>();
 builder.Services.AddSingleton<PacketIntake>();
+builder.Services.AddSingleton<IOperationsRetentionParticipant, ProcessorRetention>();
+builder.Services.AddProcessorEvents();
 builder.Services.AddSingleton<Settings>();
 builder.Services.AddSingleton<Providers>();
 builder.Services.AddSingleton<TesseractPageReader>();
@@ -138,6 +140,9 @@ var api = app.MapGroup("/api")
         new Microsoft.AspNetCore.Mvc.ProducesResponseTypeAttribute(typeof(ApiError), 403),
         new Microsoft.AspNetCore.Mvc.ProducesResponseTypeAttribute(typeof(ApiError), 500)
     );
+api.MapSubmissions();
+api.MapProcessorEvents();
+api.MapProcessorResults();
 api.MapGet("/health", () => TypedResults.Ok(new HealthResponse("ok")))
     .WithName("GetHealth")
     .WithSummary("Check API availability");

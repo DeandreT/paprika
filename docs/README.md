@@ -18,6 +18,7 @@ For reviewers: [upload, review, approve and export a packet](classification-guid
 
 ## Integrate a client
 
+- [Submit a packet as a scoped machine client](processor-submissions.md), [replay status events or configure notifications](processor-events.md) and [retrieve approved results](processor-results.md).
 - [Use the packet API and OpenAPI](api.md) for upload, polling, review and download. To manage workflow definitions, use the [catalog API](workflows-contract.md#catalog).
 - [Import attachments from a Microsoft 365 shared mailbox](graph-mailbox.md), check sync progress and reconcile repeated files.
 - [Configure reference lookups, folder imports and deliveries](connectors-platform.md). When receiving an approved ZIP, [read the field contract and try the synthetic handoff](approved-fields.md).

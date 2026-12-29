@@ -42,7 +42,11 @@ public sealed class OpenApiTests
             );
             Assert.Equal(
                 routes
-                    .Select(r => r.RoutePattern.RawText!.Replace(":int", "").TrimEnd('/'))
+                    .Select(r =>
+                        r.RoutePattern.RawText!.Replace(":int", "")
+                            .Replace(":long", "")
+                            .TrimEnd('/')
+                    )
                     .Distinct()
                     .Order(),
                 paths.EnumerateObject().Select(p => p.Name.TrimEnd('/')).Order()
@@ -58,7 +62,10 @@ public sealed class OpenApiTests
                         .EnumerateObject()
                         .Single(p =>
                             p.Name.TrimEnd('/')
-                            == route.RoutePattern.RawText!.Replace(":int", "").TrimEnd('/')
+                            == route
+                                .RoutePattern.RawText!.Replace(":int", "")
+                                .Replace(":long", "")
+                                .TrimEnd('/')
                         );
                     var operation = path.Value.GetProperty(method.ToLowerInvariant());
                     Assert.True(names.Add(operation.GetProperty("operationId").GetString()!));
@@ -152,6 +159,39 @@ public sealed class OpenApiTests
                     .GetProperty("properties")
                     .GetProperty("files")
                     .GetProperty("items")
+                    .GetProperty("format")
+                    .GetString()
+            );
+            const string processor = "/api/processor/v1/submissions";
+            var submit = paths.GetProperty(processor).GetProperty("post");
+            Assert.Contains("Disabled by default", submit.GetProperty("description").GetString());
+            Assert.True(submit.GetProperty("responses").TryGetProperty("401", out _));
+            var occurrenceHeader = submit
+                .GetProperty("parameters")
+                .EnumerateArray()
+                .Single(p => p.GetProperty("name").GetString() == "Idempotency-Key");
+            Assert.True(occurrenceHeader.GetProperty("required").GetBoolean());
+            var parts = submit
+                .GetProperty("requestBody")
+                .GetProperty("content")
+                .GetProperty("multipart/form-data")
+                .GetProperty("schema");
+            Assert.Contains(parts.GetProperty("required").EnumerateArray(), p =>
+                p.GetString() == "workflowVersion"
+            );
+            Assert.False(parts.GetProperty("properties").TryGetProperty("testRun", out _));
+            var pdf = paths
+                .GetProperty(
+                    processor + "/{packetId}/results/{revision}/{resultId}/documents/{ordinal}"
+                )
+                .GetProperty("get")
+                .GetProperty("responses")
+                .GetProperty("200")
+                .GetProperty("content");
+            Assert.Equal(
+                "binary",
+                pdf.GetProperty("application/pdf")
+                    .GetProperty("schema")
                     .GetProperty("format")
                     .GetString()
             );

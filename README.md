@@ -23,6 +23,8 @@ On later runs, omit `-Install`. Press **Ctrl+C** to stop both the API and the we
 
 ## Documentation
 
+For an automated caller, [submit and track a packet](docs/processor-submissions.md) without granting review access. A separate reviewer can [open the exact revision](docs/reviewer-links.md) before the caller [retrieves approved documents](docs/processor-results.md).
+
 - [Start with the task guides](docs/README.md) for packet review, workflow setup, API integration, operations or development.
 - [Browse the generated API docs](http://127.0.0.1:5080/docs) while the local API is running.
 - [Packet processing diagram: from intake to approved output](docs/workflows-contract.md#packet-processing-path) follows one packet through the worker, review and reference checks, PDF or ZIP download, and optional connector delivery.

@@ -203,10 +203,11 @@ public sealed partial class PacketIntake(
             {
                 if (folderKey is not null)
                     key = folderKey(packet.Attachments.Single());
-                if (key is not null)
+                var lockKey = packet.ProcessorSubmission?.Binding ?? key;
+                if (lockKey is not null)
                 {
                     keyLock = intakeKeys[
-                        (int)((uint)StringComparer.Ordinal.GetHashCode(key) % intakeKeys.Length)
+                        (int)((uint)StringComparer.Ordinal.GetHashCode(lockKey) % intakeKeys.Length)
                     ];
                     await keyLock.WaitAsync(ct);
                     holdKey = true;

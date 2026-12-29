@@ -181,6 +181,16 @@ public static class OperationsPlatformRegistration
                     return;
                 }
                 var access = context.RequestServices.GetRequiredService<OperationsAccess>();
+                if (context.GetEndpoint()?.Metadata.GetMetadata<ProcessorPermission>() is not null)
+                {
+                    await ProcessorAccess.Authorize(context, access.Shared, next);
+                    return;
+                }
+                if (ProcessorAccess.IsMachineRequest(context.Request))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
                 var identity = access.Resolve(context);
                 if (
                     context.Request.Path == "/api/operations-platform/session"

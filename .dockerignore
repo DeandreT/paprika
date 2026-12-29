@@ -23,4 +23,7 @@ server/CaseFlows/**
 !server/Clarifications/
 server/Clarifications/**
 !server/Clarifications/*.cs
+!server/Processor/
+server/Processor/**
+!server/Processor/*.cs
 !server/paprika.Api.csproj
