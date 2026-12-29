@@ -26,4 +26,7 @@ server/Clarifications/**
 !server/Processor/
 server/Processor/**
 !server/Processor/*.cs
+!server/StorageIntegrity/
+server/StorageIntegrity/**
+!server/StorageIntegrity/*.cs
 !server/paprika.Api.csproj
