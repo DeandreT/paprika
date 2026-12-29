@@ -13,6 +13,7 @@ public static class ConnectorEndpoints
         services.AddSingleton<ConnectorDeliveryStore>();
         services.AddHostedService<ConnectorWorker>();
         services.AddSingleton<IOperationsRetentionParticipant, ConnectorRetentionParticipant>();
+        services.AddSingleton<IOperationsRetentionParticipant, ConnectorDeliveryHistoryRetention>();
         return services;
     }
 
@@ -21,6 +22,7 @@ public static class ConnectorEndpoints
         app.MapGraphMailbox();
         app.MapFolderScans();
         var api = app.MapGroup("/api/connectors").WithTags("Connectors");
+        api.MapConnectorDeliveryHistory();
         api.MapGet("/", (ConnectorCatalog catalog) => TypedResults.Ok(catalog.All()))
             .WithName("ListConnectors")
             .WithSummary(
@@ -70,8 +72,12 @@ public static class ConnectorEndpoints
                 TypedResults.Ok(deliveries.All(packetId))
             )
             .WithName("ListConnectorDeliveries");
-        api.MapPost("/deliveries/{id}/retry", (string id, ConnectorDeliveryStore deliveries) =>
-                PlatformReply.Run(() => deliveries.Retry(id))
+        api.MapPost(
+                "/deliveries/{id}/retry",
+                (string id, ConnectorDeliveryStore deliveries, HttpContext context) =>
+                    PlatformReply.Run(() =>
+                        deliveries.Retry(id, OperationsAccess.Identity(context).Name)
+                    )
             )
             .WithName("RetryConnectorDelivery")
             .WithSummary(
