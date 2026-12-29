@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
-    [string]$Root = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
+    [string]$Root = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent),
+    [string]$RestoreAssets = (Join-Path $Root 'server/obj/project.assets.json'),
+    [string]$PackageCache
 )
 $ErrorActionPreference = 'Stop'
 # Package metadata has optional elements; absent XML properties return null.
@@ -60,9 +62,16 @@ $pdfHeaders = foreach ($map in 'pdf.mjs.map','pdf.worker.mjs.map') {
 }
 Save-Text "$web/notices/pdfjs-dist/source-notices.txt" ($pdfHeaders -join "`n")
 Copy-Text "$pdf/LICENSE" "$notices/terms/Apache-2.0.txt"
-Copy-Text "$PSScriptRoot/MIT.txt" "$notices/terms/MIT.txt"
+Copy-Text "$root/scripts/licensing/MIT.txt" "$notices/terms/MIT.txt"
 
-$assets = Get-Content -LiteralPath "$root/server/obj/project.assets.json" -Raw | ConvertFrom-Json -AsHashtable
+if ($PackageCache) {
+    . "$PSScriptRoot/../packaging/assembly.ps1"
+    $PackageCache = Get-FullPath $PackageCache
+    $RestoreAssets = Get-FullPath $RestoreAssets
+    Assert-PlainPath $PackageCache
+    Assert-PlainPath $RestoreAssets
+}
+$assets = Get-Content -LiteralPath $RestoreAssets -Raw | ConvertFrom-Json -AsHashtable
 $deps = Get-Content -LiteralPath "$stage/paprika.Api.deps.json" -Raw | ConvertFrom-Json -AsHashtable
 foreach ($key in $deps.libraries.Keys) {
     $pkg = $deps.libraries[$key]
@@ -74,10 +83,21 @@ foreach ($key in $deps.libraries.Keys) {
 $rows = foreach ($key in ($assets.libraries.Keys | Sort-Object)) {
     $lib = $assets.libraries[$key]
     if ($lib.type -ne 'package') { continue }
-    $path = @($assets.packageFolders.Keys | ForEach-Object { Join-Path $_ $lib.path } | Where-Object { Test-Path -LiteralPath $_ })[0]
+    if ($key -notmatch '^[\w][\w.-]*/[\w][\w.+-]*$' -or $lib.path -ne $key) { throw "Invalid package path: $key" }
+    if ($PackageCache) {
+        # Never resolve a producer machine's packageFolders on the assembly machine.
+        $path = Join-Path $PackageCache $lib.path
+        $metadata = Join-Path $path '.nupkg.metadata'
+        Assert-PlainPath $metadata
+        $cached = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+        if (!$lib.sha512 -or $cached.contentHash -cne $lib.sha512) { throw "Cached restore differs for $key" }
+    } else {
+        $path = @($assets.packageFolders.Keys | ForEach-Object { Join-Path $_ $lib.path } | Where-Object { Test-Path -LiteralPath $_ })[0]
+    }
     if (!$path) { throw "Restored package missing: $key" }
     $spec = @(Get-ChildItem -LiteralPath $path -File -Filter '*.nuspec')
     if ($spec.Count -ne 1) { throw "Expected one nuspec for $key" }
+    if ($PackageCache) { Assert-PlainPath $spec[0].FullName }
     $meta = ([xml]([IO.File]::ReadAllText($spec[0].FullName))).package.metadata
     $dir = "$notices/nuget/$key"
     Copy-Text $spec[0].FullName "$dir/$($spec[0].Name)"
@@ -85,6 +105,8 @@ $rows = foreach ($key in ($assets.libraries.Keys | Sort-Object)) {
         $leaf = [IO.Path]::GetFileName($rel)
         if ($leaf -match '^(licen[cs]e|notices?|copying|copyright|third[-_. ]?party(?:[-_. ]?notices?)?|patents?)([-_. ].*)?$' -or
             ($meta.license.type -eq 'file' -and $rel -eq $meta.license.'#text')) {
+            if ($rel -match '(^|[\\/])\.{0,2}([\\/]|$)|:') { throw "Invalid notice path for $key" }
+            if ($PackageCache) { Assert-PlainPath ([IO.Path]::Combine($path, $rel)) }
             Copy-Text "$path/$rel" "$dir/$rel"
             $rel
         }
@@ -137,10 +159,13 @@ foreach ($dll in 'UglyToad.PdfPig.dll','UglyToad.PdfPig.Fonts.dll') {
     }
     Save-Text "$embedded/$dll.txt" ($parts -join "`n")
 }
+foreach ($required in "$embedded/MustRead.html", "$web/notices/pdfjs-dist/LICENSE", "$web/notices/pdfjs-dist/wasm/LICENSE_QCMS") {
+    if ((Get-Item -LiteralPath $required).Length -le 0) { throw "Empty required notice: $required" }
+}
+$nuget = [System.Management.Automation.WildcardPattern]::Escape("$notices/nuget")
 foreach ($required in @(
-    "$embedded/MustRead.html", "$web/notices/pdfjs-dist/LICENSE", "$web/notices/pdfjs-dist/wasm/LICENSE_QCMS",
-    "$notices/nuget/Docnet.Core/*/runtimes/linux/native/LICENSE", "$notices/nuget/Docnet.Core/*/runtimes/osx-x64/native/LICENSE",
-    "$notices/nuget/SkiaSharp.NativeAssets.Linux/*/THIRD-PARTY-NOTICES.txt", "$notices/nuget/SQLite/*/LICENSE.txt"
+    "$nuget/Docnet.Core/*/runtimes/linux/native/LICENSE", "$nuget/Docnet.Core/*/runtimes/osx-x64/native/LICENSE",
+    "$nuget/SkiaSharp.NativeAssets.Linux/*/THIRD-PARTY-NOTICES.txt", "$nuget/SQLite/*/LICENSE.txt"
 )) {
     if (!(Get-Item -Path $required -ErrorAction SilentlyContinue | Where-Object Length -gt 0)) { throw "Required notice missing: $required" }
 }
