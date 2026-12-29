@@ -29,6 +29,7 @@ For reviewers: [upload, review, approve and export a packet](classification-guid
 
 ## Develop and evaluate
 
+- [Compare two runs on one fixed offline batch](paired-evaluation.md).
 - [Packet processing diagram: from intake to approved output](workflows-contract.md#packet-processing-path). Follow the server calls, queues and saved revisions through review, download and connector delivery.
 - [Implement a workflow capability](platform-contract.md) alongside the frozen workflow, packet state, authorization and retention contracts.
 - [Build, format and test](development.md), [check a packaged release](development.md#check-a-release), or [prepare a source release](development.md#prepare-a-source-release).
