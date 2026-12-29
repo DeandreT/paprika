@@ -75,7 +75,7 @@
         <article [class.selected]="task.packetId === packetId">
           <strong>{{ task.workflowId }} · {{ task.state }} · priority {{ task.priority }}</strong>
           <p>Packet {{ task.packetId }} · revision {{ task.packetRevision }} · due {{ task.dueAt | date:'medium' }}</p>
-          @if (task.documentTypes?.length) { <p>Current types: {{ task.documentTypes?.join(', ') }}</p> }
+          @if (task.documentTypes?.length) { <p>Current types: {{ task.documentTypes.join(', ') }}</p> }
           @if (task.awaitingClarification) { <strong>Awaiting clarification</strong> }
           @if (task.overdue) { <strong>Overdue</strong> }
           @if (task.claimedBy) { <p>Claimed by {{ task.claimedBy }} until {{ task.leaseUntil | date:'medium' }}</p> }
