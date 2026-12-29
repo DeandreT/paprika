@@ -148,14 +148,16 @@ public sealed class FlowPipelineTests
         using var db = new CaseFlowDatabase();
         int firstCalls = 0,
             secondCalls = 0;
-        using var provider = new FakeAi((page, _) =>
-        {
-            if (page.StartsWith("first", StringComparison.Ordinal))
-                Interlocked.Increment(ref firstCalls);
-            else if (Interlocked.Increment(ref secondCalls) <= (exhaust ? 4 : 1))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
-            return Task.FromResult(GroundedAnswer());
-        });
+        using var provider = new FakeAi(
+            (page, _) =>
+            {
+                if (page.StartsWith("first", StringComparison.Ordinal))
+                    Interlocked.Increment(ref firstCalls);
+                else if (Interlocked.Increment(ref secondCalls) <= (exhaust ? 4 : 1))
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+                return Task.FromResult(GroundedAnswer());
+            }
+        );
         await using var host = new FlowHost(db.Store.Root, provider);
         var store = host.Services.GetRequiredService<Store>();
         var engine = host.Services.GetRequiredService<FlowEngine>();
@@ -220,10 +222,9 @@ public sealed class FlowPipelineTests
             await Task.Delay(50, timeout.Token);
         Assert.Equal(
             "ACME",
-            engine
-                .Get(approved)!
-                .Executions.Single(e => e.BlockId == "use")
-                .Result!.Fields["reviewed"]
+            engine.Get(approved)!.Executions.Single(e => e.BlockId == "use").Result!.Fields[
+                "reviewed"
+            ]
         );
         Assert.Equal(1, Volatile.Read(ref firstCalls));
         Assert.Equal(exhaust ? 5 : 2, Volatile.Read(ref secondCalls));
@@ -237,14 +238,16 @@ public sealed class FlowPipelineTests
         packet.Documents = WorkflowAssembly.Assemble(packet);
         db.Store.Save(packet);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var pending = new FakeAi(async (_, ct) =>
-        {
-            entered.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            return GroundedAnswer();
-        });
-        using var rejected = new FakeAi((_, _) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized))
+        using var pending = new FakeAi(
+            async (_, ct) =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return GroundedAnswer();
+            }
+        );
+        using var rejected = new FakeAi(
+            (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized))
         );
         var settings = new Settings(
             new ConfigurationBuilder().AddInMemoryCollection(ProviderSettings()).Build()
@@ -384,12 +387,14 @@ public sealed class FlowPipelineTests
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.ConfigureAppConfiguration((_, config) =>
-            {
-                var values = ProviderSettings();
-                values["paprika:DataDirectory"] = root;
-                config.AddInMemoryCollection(values);
-            });
+            builder.ConfigureAppConfiguration(
+                (_, config) =>
+                {
+                    var values = ProviderSettings();
+                    values["paprika:DataDirectory"] = root;
+                    config.AddInMemoryCollection(values);
+                }
+            );
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHttpClientFactory>();
