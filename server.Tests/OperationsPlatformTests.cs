@@ -278,6 +278,54 @@ public sealed class OperationsPlatformTests : IDisposable
         );
     }
 
+    [Theory]
+    [InlineData("4", null, 4)]
+    [InlineData("4", 9, 9)]
+    [InlineData(null, null, 24)]
+    [InlineData("0", null, 1)]
+    [InlineData("9000", null, 8760)]
+    public void CorrectionAndAutomaticReviewUseTheSameSlaFromDifferentStartTimes(
+        string? configured,
+        int? workflowHours,
+        int expectedHours
+    )
+    {
+        var config = Config();
+        config["paprika:Operations:ReviewSlaHours"] = configured;
+        var store = new Store(config);
+        var correction = Packet(store, "approved", age: 3);
+        var review = Packet(store, age: 2);
+        if (workflowHours is int hours)
+        {
+            foreach (var packet in new[] { correction, review })
+            {
+                packet.Workflow = packet.EffectiveWorkflow with
+                {
+                    Capabilities = new WorkflowCapabilities(
+                        Operations: new OperationsPolicy(hours)
+                    ),
+                };
+                store.Save(packet);
+            }
+        }
+
+        var operations = new OperationsPlatformStore(store, config);
+        var automatic = Assert.Single(operations.Tasks(Admin));
+        Assert.Equal(review.Id, automatic.PacketId);
+        Assert.Equal(review.CreatedAt.AddHours(expectedHours), automatic.DueAt);
+
+        var opened = operations.OpenReview(correction.Id, correction.Revision, Admin);
+        Assert.Equal(opened.CreatedAt.AddHours(expectedHours), opened.DueAt);
+        var scheduled = operations.Schedule(
+            opened.Id,
+            new(opened.Revision, 8, opened.DueAt.AddDays(1)),
+            Admin
+        );
+        var existing = operations.OpenReview(correction.Id, correction.Revision, Admin);
+        Assert.Equal(scheduled.DueAt, existing.DueAt);
+        Assert.Equal(scheduled.Priority, existing.Priority);
+    }
+
     [Fact]
     public void SlaOrderingUsesPriorityThenDueDate()
     {

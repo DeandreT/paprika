@@ -3,6 +3,8 @@ using Microsoft.Data.Sqlite;
 
 namespace paprika;
 
+public sealed record ReviewConflict(string Error, string? Reason = null, int? Revision = null);
+
 public sealed class Store
 {
     internal const string IntakeKeyConflict =
@@ -720,8 +722,18 @@ public sealed class Store
         string? actor = null,
         OperationsPlatformStore? operations = null,
         QualityStore? quality = null
+    ) => Review(id, r, out _, actor, operations, quality);
+
+    internal (Packet? Packet, int Code, string? Error) Review(
+        string id,
+        ReviewRequest r,
+        out ReviewConflict? conflict,
+        string? actor,
+        OperationsPlatformStore? operations,
+        QualityStore? quality
     )
     {
+        conflict = null;
         lock (gate)
         {
             using var c = Open();
@@ -793,8 +805,15 @@ public sealed class Store
             try
             {
                 ExtractionPlatform.RunConfigured(c, tx, p);
-                if (r.Approve)
-                    ExtractionPlatform.EnsureComplete(c, tx, p);
+                if (
+                    r.Approve
+                    && ExtractionPlatform.Blockers(c, tx, p).FirstOrDefault() is { } blocker
+                )
+                {
+                    // Returning before commit rolls back the proposed split and its extraction.
+                    conflict = new(blocker, "extractionIncomplete", r.Revision);
+                    return (null, 409, blocker);
+                }
             }
             catch (WorkflowException exception)
             {

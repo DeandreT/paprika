@@ -23,7 +23,8 @@ public sealed class ConnectorDeliveryStore
         using var c = store.Open();
         using var q = c.CreateCommand();
         q.CommandText =
-            "CREATE TABLE IF NOT EXISTS connector_jobs(id TEXT PRIMARY KEY,connector_id TEXT NOT NULL,packet_id TEXT NOT NULL,revision INTEGER NOT NULL,json TEXT NOT NULL,payload BLOB NOT NULL,next_at TEXT NOT NULL,UNIQUE(connector_id,packet_id,revision));";
+            "CREATE TABLE IF NOT EXISTS connector_jobs(id TEXT PRIMARY KEY,connector_id TEXT NOT NULL,packet_id TEXT NOT NULL,revision INTEGER NOT NULL,json TEXT NOT NULL,payload BLOB NOT NULL,next_at TEXT NOT NULL,UNIQUE(connector_id,packet_id,revision));"
+            + "CREATE INDEX IF NOT EXISTS connector_jobs_destination ON connector_jobs(packet_id,revision,connector_id COLLATE NOCASE);";
         q.ExecuteNonQuery();
     }
 
@@ -57,10 +58,7 @@ public sealed class ConnectorDeliveryStore
             catalog.Root(connectorId, "folderExport");
         else
         {
-            if (!bool.TryParse(config["SupportsIdempotency"], out var supported) || !supported)
-                throw new InvalidDataException(
-                    "HTTP delivery requires a receiver explicitly configured to honor Idempotency-Key."
-                );
+            RequireIdempotency(config);
             var pair = catalog.Request(connectorId, "httpDelivery", HttpMethod.Post);
             pair.Client.Dispose();
             pair.Request.Dispose();
@@ -121,16 +119,14 @@ public sealed class ConnectorDeliveryStore
         var hash = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
         using var q = c.CreateCommand();
         q.Transaction = tx;
-        q.CommandText =
-            "SELECT json FROM connector_jobs WHERE connector_id=$connector AND packet_id=$packet AND revision=$revision";
+        if (FindDestination(c, tx, connectorId, packet.Id, packet.Revision) is { } existing)
+        {
+            tx.Commit();
+            return existing;
+        }
         q.Parameters.AddWithValue("$connector", connectorId);
         q.Parameters.AddWithValue("$packet", packet.Id);
         q.Parameters.AddWithValue("$revision", packet.Revision);
-        if (q.ExecuteScalar() is string existing)
-        {
-            tx.Commit();
-            return JsonSerializer.Deserialize<ConnectorDelivery>(existing, Contract.Json)!;
-        }
         var id = Guid.NewGuid().ToString("N");
         var job = new ConnectorDelivery(
             id,
@@ -160,6 +156,44 @@ public sealed class ConnectorDeliveryStore
         q.ExecuteNonQuery();
         tx.Commit();
         return job;
+    }
+
+    private static void RequireIdempotency(IConfiguration config)
+    {
+        if (!bool.TryParse(config["SupportsIdempotency"], out var supported) || !supported)
+            throw new InvalidDataException(
+                "HTTP delivery requires a receiver explicitly configured to honor Idempotency-Key."
+            );
+    }
+
+    // Connector IDs are ASCII. Match configuration's case-insensitive lookup while
+    // retaining the original spelling in the frozen binding and ledger. The write
+    // transaction serializes lookup and insert even on pre-existing databases.
+    private static ConnectorDelivery? FindDestination(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        string connectorId,
+        string packetId,
+        int revision
+    )
+    {
+        using var q = c.CreateCommand();
+        q.Transaction = tx;
+        q.CommandText =
+            "SELECT json FROM connector_jobs WHERE connector_id=$connector COLLATE NOCASE AND packet_id=$packet AND revision=$revision LIMIT 2";
+        q.Parameters.AddWithValue("$connector", connectorId);
+        q.Parameters.AddWithValue("$packet", packetId);
+        q.Parameters.AddWithValue("$revision", revision);
+        using var rows = q.ExecuteReader();
+        if (!rows.Read())
+            return null;
+        var json = rows.GetString(0);
+        if (rows.Read())
+            throw new InvalidDataException(
+                "Multiple delivery keys exist for this connector and revision. Reconcile them before delivery."
+            );
+        return JsonSerializer.Deserialize<ConnectorDelivery>(json, Contract.Json)
+            ?? throw new InvalidDataException("Invalid delivery record.");
     }
 
     private void RequireApproved(Packet packet, int revision)
@@ -236,6 +270,8 @@ public sealed class ConnectorDeliveryStore
         var packet = Store.Read(c, tx, job.PacketId)
             ?? throw new KeyNotFoundException("Packet not found.");
         RequireApproved(packet, job.Revision);
+        if (FindDestination(c, tx, job.ConnectorId, job.PacketId, job.Revision)?.Id != job.Id)
+            throw new InvalidDataException("Delivery identity does not match the ledger.");
         job = job with { Status = "queued", Error = null };
         Write(c, tx, job, DateTimeOffset.UtcNow);
         tx.Commit();
@@ -303,6 +339,8 @@ public sealed class ConnectorDeliveryStore
             var packet = Store.Read(c, tx, job.PacketId)
                 ?? throw new InvalidOperationException("Packet is unavailable.");
             RequireApproved(packet, job.Revision);
+            if (FindDestination(c, tx, job.ConnectorId, job.PacketId, job.Revision)?.Id != job.Id)
+                throw new InvalidDataException("Delivery identity does not match the ledger.");
             if (packet.EffectiveWorkflow.Hash != job.WorkflowHash)
                 throw new InvalidOperationException("Workflow changed.");
             if (Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant() != job.ContentHash)
@@ -361,8 +399,7 @@ public sealed class ConnectorDeliveryStore
             }
             else if (config["Kind"] == "httpDelivery")
             {
-                if (config["SupportsIdempotency"] != "true")
-                    throw new InvalidDataException("Receiver idempotency approval is required.");
+                RequireIdempotency(config);
                 var pair = catalog.Request(job.ConnectorId, "httpDelivery", HttpMethod.Post);
                 using var client = pair.Client;
                 using var request = pair.Request;
@@ -370,14 +407,7 @@ public sealed class ConnectorDeliveryStore
                 request.Headers.Add("X-Content-SHA256", job.ContentHash);
                 request.Content = new ByteArrayContent(payload);
                 request.Content.Headers.ContentType = new("application/zip");
-                using var response = await client.SendAsync(
-                    request,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    ct
-                );
-                await ConnectorCatalog.BoundedAsync(response.Content, 64 * 1024, ct);
-                if (!response.IsSuccessStatusCode)
-                    throw new HttpRequestException("Delivery transport did not acknowledge.");
+                await catalog.SendBoundedAsync(client, request, delivery: true, ct);
             }
             else
                 throw new InvalidDataException("Configured delivery kind changed.");
@@ -415,6 +445,7 @@ public sealed class ConnectorDeliveryStore
                         : "Connector attempt failed; inspect server configuration and destination.",
             };
         }
+        ct.ThrowIfCancellationRequested();
         Write(
             c,
             tx,

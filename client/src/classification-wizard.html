@@ -95,12 +95,14 @@
                   [(reason)]="w.clarificationReason"
                   (decide)="w.save(false, $event)" />
               }
-              @if (w.guidedReferenceReview()) {
+              @if (w.guidedReferenceReview() || w.references.accessMessage()) {
                 @let noun = w.shipmentRequired() ? 'shipment' : 'reference';
                 <div class="shipment-check" role="status" data-testid="shipment-check">
                   @if (doc.businessReference.length > 500) { <p class="warning">{{ w.referenceLabel() }} must be 500 characters or fewer.</p> }
                   @if (w.shipmentRequired() && !doc.businessReference.trim() && doc.type !== 'unknown') { <p class="warning">Enter the Shipment ID for this document. It's required before approval.</p> }
-                  @if (!w.referencePolicy()) { <p class="small muted">This workflow has no reference lookup configured.</p> }
+                  @if (!w.referencePolicy()) {
+                    @if (w.guidedReferenceReview()) { <p class="small muted">This workflow has no reference lookup configured.</p> }
+                  }
                   @else if (w.referenceAction()) { <p>{{ w.referenceAction() }}</p> }
                   @else if (w.stale()) { <p class="warning">Verification is uncertain. Refresh the packet before checking again.</p> }
                   @else if (w.references.readError()) { <p class="warning">{{ w.references.readError() }}</p> }
@@ -138,7 +140,7 @@
                   }
                   @if (w.references.accessMessage()) { <p class="small">{{ w.references.accessMessage() }}</p> }
                   @if (w.references.accessMessage() && !w.stale()) {
-                    <button mat-button (click)="w.refreshReviewAccess()" [disabled]="w.busy()">Refresh review access</button>
+                    <button mat-button (click)="w.refreshReviewAccess()" [disabled]="w.packetBusy()">Refresh review access</button>
                   }
                   @if (w.references.readError()) {
                     <button mat-button (click)="w.open(packet.id)" [disabled]="w.busy()">Refresh packet</button>
@@ -152,7 +154,7 @@
               <div class="catalog-actions"><button mat-stroked-button data-testid="guided-save" (click)="w.save(false)" [disabled]="!w.editable() || !w.dirty()">Save draft</button><span class="small muted">{{ w.clarifying() ? 'Unsaved clarification' : w.fieldEditing() ? 'Editing field' : w.dirty() ? 'Unsaved changes' : 'Saved' }}</span></div>
               @if (packet.workflow?.capabilities?.extraction) {
                 @if (w.dirty()) { <p class="small muted">Save the document changes before editing extracted fields.</p> }
-                <app-packet-fields [packet]="packet" [documentId]="doc.id" [disabled]="w.fieldReviewBlocked()" (editingChanged)="w.fieldEditing.set($event)" (saved)="w.fieldSaved($event)" (reloadPacket)="w.open(packet.id)" />
+                <app-packet-fields [guided]="true" [packet]="packet" [documentId]="doc.id" [disabled]="w.fieldReviewBlocked()" (editingChanged)="w.fieldEditing.set($event)" (saved)="w.fieldSaved($event)" (reloadPacket)="w.open(packet.id)" />
               }
               <button mat-button class="guided-reorganize" (click)="w.setClassificationAdvanced(true)" [disabled]="w.busy()">Split or reorganize pages</button>
               <details class="guided-packet-details"><summary>Packet details</summary><p data-testid="packet-name">{{ packet.name }}</p><p class="small muted">{{ packet.workflow?.name }} · {{ packet.pages.length }} pages · {{ packet.mode }}</p></details>
@@ -179,9 +181,7 @@
       } @else if (w.classificationStage() === 'export' && packet.status === 'approved' && !w.dirty()) {
         @if (w.releaseBlocked()) {
           <h3>Packet approved</h3>
-          @if (w.references.reading()) { <p>Checking verification for the approved revision…</p> }
-          @else if (w.references.verdict()?.releaseBlocker === 'extraction') { <p class="warning">Review the required extracted fields before export or delivery.</p> }
-          @else { <p class="warning">{{ w.references.readError() || 'Export and delivery require verified references for every document in this revision.' }} Return to review to check the references.</p> }
+          <p class="warning">{{ w.releaseMessage() }} @if (w.references.verdict()?.releaseBlocker === 'references') { Return to review to check the references. }</p>
         } @else {
           <h3>Approved downloads</h3>
           <a mat-flat-button [href]="w.exportUrl()" data-testid="guided-export">Download ZIP</a>

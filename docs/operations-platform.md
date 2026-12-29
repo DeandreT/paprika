@@ -77,7 +77,9 @@ operations.RecordReview(connection, transaction, packetId, originalRevision, act
 
 SQLite in the existing jobs database persists tasks, claims, optimistic revisions, outcome/history and tombstones. Immediate write transactions serialize competing claims across processes. Lease expiration clears ownership and increments the task revision, so an expired owner cannot renew or release using stale state. One task exists per packet review revision. Reading the queue synchronizes new review work, expires leases and supersedes obsolete revisions; it does not start external work. Ordering is open before closed, priority descending, due date ascending, then creation/ID. Metrics are workflow-filtered. A completed queue outcome alone is not document approval; actual packet approval remains the core review API.
 
-Workflow capabilities may contain `OperationsPolicy(ReviewSlaHours=24, DefaultPriority=0, LeaseSeconds=900)`. Validation accepts SLA 1–8760 hours, priority 0–100 and leases 30–3600 seconds. SLA starts at packet creation for automatically generated tasks; explicit correction requests start their due date when opened. Unconfigured workflows use the server SLA fallback. Task claim/renew requests can override lease seconds within the bounds.
+Workflow capabilities may contain `OperationsPolicy(ReviewSlaHours=24, DefaultPriority=0, LeaseSeconds=900)`. Validation accepts SLA 1–8760 hours, priority 0–100 and leases 30–3600 seconds. SLA starts at packet creation for automatically generated tasks; explicit correction requests start their due date when opened. Without a workflow operations policy, both kinds of task use `paprika:Operations:ReviewSlaHours` (default 24, limited to 1–8760). For example, setting it to 4 gives a newly opened correction four hours from opening, even for an older approved packet. Opening an existing task preserves its schedule. Task claim/renew requests can override lease seconds within the bounds.
+
+In Team access and tasks, administrators can expand **Set priority and due date** on each open task. Each draft starts with that task’s priority and due date in browser local time. Saving one card leaves edits on other unchanged tasks alone. A new task revision reloads its saved values. Changing only priority keeps the original due instant, including seconds.
 
 Base path: `/api/operations-platform`. Dates are ISO-8601 strings; JSON property names are camelCase. Conflict/validation errors use `{error:string}` and HTTP 409/400, authentication 401, role failure 403, hidden/missing targets 404.
 
@@ -117,6 +119,8 @@ interface Tombstone { packetId: string; packetRevision: number; workflowId: stri
 | POST `/retention/purge` | `{packetId,revision,confirmPermanentDeletion:true}` | `Tombstone`; separate permanent-deletion opt-in required |
 
 ## Retention safety and limitations
+
+Confirm archive on the individual packet card. For permanent deletion, check dependencies first, then confirm the specific packet and revision. Checking dependencies again, switching the selected packet or revision, refreshing or signing out clears the previous confirmation and dependency result.
 
 There is no unattended deletion job. Both execution settings default false; preview remains available. Archive rechecks packet revision, terminal state, minimum age since creation and recorded activity, open tasks, durable packet work, in-progress deliveries, descendants and registered participant blockers inside a write transaction. Archiving records an audit/tombstone and hides the packet from packet/list/module-scoped APIs, while retaining originals/history. It is not privacy erasure; operational evidence or snapshots in global module views may still exist.
 

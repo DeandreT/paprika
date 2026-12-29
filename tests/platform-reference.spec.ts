@@ -103,4 +103,39 @@ test('real UI dataset and PDF reference lookup survive approval but a corrected 
   const blocked = await request.get(`/api/packets/${queued.id}/export`);
   expect(blocked.status()).toBe(409);
   expect((await blocked.json()).error).toContain('Verify');
+  await expect(page.getByTestId('release-blocked')).toContainText('require verified references');
+  await expect(page.getByTestId('document-download')).toBeDisabled();
+  await expect(page.getByTestId('export-packet')).toBeDisabled();
+
+  // Restore the original reference, but approve before checking it this time.
+  await page.getByRole('textbox', { name: 'Business reference', exact: true }).fill(reference);
+  const saved = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith(`/packets/${queued.id}/review`));
+  await page.getByTestId('save-review').click();
+  expect((await saved).ok()).toBeTruthy();
+  await expect(page.getByTestId('save-review')).toBeDisabled();
+  await page.getByTestId('approve-review').click();
+  await expect(page.getByTestId('release-blocked')).toContainText('require verified references');
+  const current = await (await request.get(`/api/packets/${queued.id}`)).json();
+  expect(current.status).toBe('approved');
+  const opened = await request.post('/api/operations-platform/tasks/open', { headers, data: { packetId: current.id, revision: current.revision } });
+  expect(opened.ok(), await opened.text()).toBe(true);
+  const reopened = await page.context().newPage();
+  await reopened.goto(`/?review=${current.id}&revision=${current.revision}`);
+  for (const workspace of [page, reopened]) {
+    await expect(workspace.getByTestId('release-blocked')).toContainText('require verified references');
+    await expect(workspace.getByTestId('document-download')).toBeDisabled();
+    await expect(workspace.getByTestId('export-packet')).toBeDisabled();
+    await expect(workspace.locator('a[data-testid="document-download"], a[data-testid="export-packet"]')).toHaveCount(0);
+  }
+  await reopened.getByRole('button', { name: 'Check reference', exact: true }).click();
+  await reopened.getByRole('button', { name: 'Verify record', exact: true }).click();
+  await expect(reopened.getByTestId('release-blocked')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Refresh release checks' }).click();
+  for (const workspace of [page, reopened]) {
+    await expect(workspace.getByTestId('document-download')).toHaveAttribute('href',
+      `/api/packets/${current.id}/documents/${current.documents[0].id}/download?revision=${current.revision}`);
+    await expect(workspace.getByTestId('export-packet')).toHaveAttribute('href', `/api/packets/${current.id}/export?revision=${current.revision}`);
+  }
+  expect((await request.get(`/api/packets/${current.id}/export?revision=${current.revision}`)).status()).toBe(200);
+  await reopened.close();
 });

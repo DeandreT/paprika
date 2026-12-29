@@ -41,7 +41,12 @@ public sealed class ConnectorIntake(ConnectorCatalog catalog, PacketIntake intak
                         ),
                     ],
                     null,
-                    new(request.WorkflowId, request.WorkflowVersion, request.TestRun),
+                    new(
+                        request.WorkflowId,
+                        request.WorkflowVersion,
+                        request.TestRun,
+                        request.WorkflowRevision
+                    ),
                     ct,
                     attachment =>
                         "connector:"

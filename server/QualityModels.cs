@@ -133,20 +133,40 @@ public static class QualityValidation
                 400,
                 "Automated approval requires independent QA sampling above zero."
             );
-        if (!validateArtifact)
-            return;
+        if (validateArtifact)
+            ValidateAutomation(policy, training, published: false);
+    }
+
+    // Existing releases retain their original policy and hash. Check all original gates,
+    // but let the router send obsolete evaluations to a human instead of failing intake.
+    internal static TrainingArtifact? ValidateForProcessing(
+        QualityPolicy? policy,
+        TrainingModelRef? training
+    )
+    {
+        Validate(policy, training, validateArtifact: false);
+        if (policy is { AutoApprove: true })
+            return ValidateAutomation(policy, training, published: true);
+        return training is null ? null : TrainingStore.Resolve(training);
+    }
+
+    private static TrainingArtifact ValidateAutomation(
+        QualityPolicy policy,
+        TrainingModelRef? training,
+        bool published
+    )
+    {
         if (training is null || !training.Approved)
             throw new WorkflowException(
                 400,
                 "Automation requires an explicitly approved frozen trained model."
             );
         var model = TrainingStore.Resolve(training);
+        TrainingClassifier.RequireRouteEvaluation(model, published);
         var evaluation = model.Evaluation;
         if (
             model.Synthetic
-            || evaluation.Status != "held-out"
             || evaluation.Examples < policy.MinimumHeldOut
-            || evaluation.ErrorUpperBound is null
             || evaluation.ErrorUpperBound > policy.MaximumErrorUpperBound
             || policy.Threshold != evaluation.Threshold
         )
@@ -154,10 +174,6 @@ public static class QualityValidation
                 400,
                 "The model does not meet the real-data held-out sample, threshold and error-bound criteria."
             );
-        if (policy.SampleRate <= 0)
-            throw new WorkflowException(
-                400,
-                "Automated approval requires independent QA sampling above zero."
-            );
+        return model;
     }
 }

@@ -9,6 +9,77 @@ namespace paprika.Tests;
 
 public sealed class ExtractionPlatformTests
 {
+    [Theory]
+    [InlineData("Invoice:\n\nCarrier: Cedar", "Invoice")]
+    [InlineData("Invoice: \t \r\nCarrier: Cedar", "Invoice")]
+    [InlineData("Invoice\r: 123", "Invoice")]
+    [InlineData("Invoice=\u2028Carrier: Cedar", "Invoice")]
+    [InlineData("Invoice: \t ", "Invoice")]
+    [InlineData("Subtotal: 72.50", "Total")]
+    [InlineData("item_Total = 72.50", "Total")]
+    public void MissingWholeLabelOrSameLineValueBlocksRequiredField(string text, string label)
+    {
+        using var db = new ExtractionTestDatabase();
+        var packet = db.Packet("Form");
+        packet.Pages[0].Text = text;
+        var definition = new ExtractionDefinition(
+            "form",
+            1,
+            [new("required", Label: label, Required: true)],
+            []
+        );
+        packet.Workflow = packet.EffectiveWorkflow with
+        {
+            Capabilities = new(
+                Extraction: new(
+                    definition.Id,
+                    definition.Version,
+                    ExtractionStorage.Hash(definition),
+                    definition
+                )
+            ),
+        };
+        var run = ExtractionPlatform.Extract(packet, definition);
+        var field = Assert.Single(Assert.Single(run.Results).Fields);
+        Assert.Equal("missing", field.Status);
+        Assert.Null(field.Value);
+        Assert.Empty(field.Evidence);
+        Assert.Contains(
+            "required requires review",
+            Assert.Single(ExtractionPlatform.Blockers(packet, run))
+        );
+    }
+
+    [Fact]
+    public void LiteralLabelsAndExplicitMultilineCapturesPreserveOriginalSpans()
+    {
+        using var db = new ExtractionTestDatabase();
+        var packet = db.Packet("Form");
+        const string text =
+            "Subtotal: 72.50\r\nDue (TOTAL\t=\u00a081.25\r\nInvoice # : A-2\nCarrier:\nCedar";
+        packet.Pages[0].Text = text;
+        var definition = new ExtractionDefinition(
+            "form",
+            1,
+            [
+                new("amount", "number", Label: "Total"),
+                new("id", Label: "Invoice #"),
+                new("carrier", Pattern: @"Carrier:\s*(?<value>\w+)"),
+            ],
+            []
+        );
+        var fields = Assert.Single(ExtractionPlatform.Extract(packet, definition).Results).Fields;
+        Assert.Equal(new[] { "81.25", "A-2", "Cedar" }, fields.Select(f => f.Value));
+        foreach (var field in fields)
+        {
+            Assert.Equal("extracted", field.Status);
+            var evidence = Assert.Single(field.Evidence);
+            Assert.Equal(field.Value, evidence.Text);
+            Assert.Equal(text.IndexOf(evidence.Text, StringComparison.Ordinal), evidence.Offset);
+            Assert.True(ExtractionPlatform.ValidEvidence(packet, evidence));
+        }
+    }
+
     [Fact]
     public void ActualSplitReviewRegeneratesCoverageAndApprovalAndReleaseRejectUncheckedRequiredValue()
     {

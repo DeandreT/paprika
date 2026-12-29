@@ -49,11 +49,15 @@ With both servers running, run `bun run test` from `tests/`, or `./scripts/verif
 
 On pull requests and pushes to `main`, [Offline regression](../.github/workflows/regression.yml) runs the backend suite and Python discovery above, including paired evaluation. It also checks field review with `bun test tests/field-review.test.ts` from the repository root. It builds the production client and Linux API with .NET SDK 10.0.404 and Bun 1.4.5, then serves them together on loopback in local Simulation with disposable data. For the optional [real OCR tests](tesseract-ocr.md#run-the-real-ocr-tests), use a manual workflow run.
 
-To repeat the Chromium selection from `tests/` against your isolated servers, use the command below. For a single published app on port 5080, set `PAPRIKA_TEST_URL=http://127.0.0.1:5080` first. Leave screenshot and existing-packet overrides unset.
+To repeat the Chromium selection from `tests/` against your isolated local servers, use the command below. For a single published app on port 5080, set `PAPRIKA_TEST_URL=http://127.0.0.1:5080` first. Leave screenshot, existing-packet and shared sign-in overrides unset. The Guided field correction test uses real task revisions but simulates the shared session in local mode. It doesn't test separate signed-in users in this run.
 
 ```sh
-bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts hosting.spec.ts openapi.spec.ts
+bun run test reviewer-links.spec.ts field-correction-review.spec.ts clarifications.spec.ts \
+  classification-wizard.spec.ts page-drag.spec.ts workflow.spec.ts workflow-ui.spec.ts \
+  platform-operations.spec.ts platform-reference.spec.ts hosting.spec.ts openapi.spec.ts
 ```
+
+CI also starts a separate copy of the published app on `127.0.0.1:5081` in shared Simulation with fresh data. The Guided correction test signs in as a reviewer limited to `guided-shared-fields` and as an administrator who claims the next revision first. It checks that the second edit survives the conflict and can be saved after the administrator releases the task. This step requires exactly one passing test, not a skip. The workflow generates both sign-in values for that run, disables tracing and removes the temporary data when the app stops. No configured accounts or repository secrets are needed.
 
 ## Check a release
 

@@ -111,6 +111,10 @@ public sealed class OperationsPlatformStore
         q.ExecuteNonQuery();
     }
 
+    private int ReviewSlaHours(OperationsPolicy? policy) =>
+        policy?.ReviewSlaHours
+        ?? Math.Clamp(config.GetValue("paprika:Operations:ReviewSlaHours", 24), 1, 8760);
+
     public OperationsRetentionPolicy RetentionPolicy =>
         new(
             Math.Max(1, config.GetValue("paprika:Operations:Retention:MinimumAgeDays", 90)),
@@ -320,14 +324,7 @@ public sealed class OperationsPlatformStore
                     "available",
                     policy?.DefaultPriority ?? 0,
                     now,
-                    p.CreatedAt.AddHours(
-                        policy?.ReviewSlaHours
-                            ?? Math.Clamp(
-                                config.GetValue("paprika:Operations:ReviewSlaHours", 24),
-                                1,
-                                8760
-                            )
-                    ),
+                    p.CreatedAt.AddHours(ReviewSlaHours(policy)),
                     null,
                     null,
                     null,
@@ -555,7 +552,7 @@ public sealed class OperationsPlatformStore
                 "available",
                 policy?.DefaultPriority ?? 0,
                 now,
-                now.AddHours(policy?.ReviewSlaHours ?? 24),
+                now.AddHours(ReviewSlaHours(policy)),
                 null,
                 null,
                 null,

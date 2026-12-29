@@ -176,18 +176,16 @@ internal sealed class GraphMailboxIntake(
             )
                 throw new GraphMailboxException(GraphFailure.Transient);
 
-            // Intake is all-or-nothing. Drop only explicitly invalid files and retry the
-            // remaining ordered set. An unclassified/workflow error never consumes the page.
-            var rejected = result.Error?.Files.Where(f => f.Status == "rejected").ToArray();
-            if (rejected is not { Length: > 0 })
+            // A rejected ZIP can still have spent the packet's page or expansion budget.
+            // Only the first rejection is conclusive. Retry later siblings in order with
+            // a fresh budget, shrinking the downloaded set by one on every failed pass.
+            var failure = result.Error?.Files.FirstOrDefault(f => f.Status == "rejected");
+            if (failure is null)
                 throw new GraphMailboxException(GraphFailure.Configuration);
-            foreach (var failure in rejected.OrderByDescending(f => f.Occurrence))
-            {
-                var index = failure.Occurrence - 1;
-                files.RemoveAt(index);
-                var item = accepted[index];
-                items[items.IndexOf(item)] = item with { Status = "rejected" };
-            }
+            var index = failure.Occurrence - 1;
+            files.RemoveAt(index);
+            var item = accepted[index];
+            items[items.IndexOf(item)] = item with { Status = "rejected" };
         }
         if (items.Count > 0 || previous.All(r => r.Status == "removed"))
             ledger.Record(

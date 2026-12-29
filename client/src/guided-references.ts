@@ -49,7 +49,8 @@ export class GuidedReferences {
     this.accessMessage.set("");
     if (!packet || !["approved", "review"].includes(packet.status)) return;
     const policy = packet.workflow?.capabilities?.reference;
-    if (!policy && !packet.workflow?.capabilities?.clarifications && !packet.workflow?.requiredIdentifierKinds.includes("shipment")) return;
+    if (!policy && !packet.workflow?.capabilities?.clarifications && !packet.workflow?.capabilities?.extraction
+        && !packet.workflow?.requiredIdentifierKinds.includes("shipment")) return;
     this.accessMessage.set("Checking review access…");
     this.session = this.loadAccess(packet, generation);
     if (policy) void this.refreshResults(packet);

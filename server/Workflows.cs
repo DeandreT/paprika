@@ -728,7 +728,12 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                 );
             })
             .ToArray();
-        var capabilities = PlatformPolicies.Freeze(c, tx, config.Capabilities);
+        var capabilities = PlatformPolicies.Freeze(
+            c,
+            tx,
+            config.Capabilities,
+            publishedIntake: !selection.TestRun
+        );
         ValidateTesseractCapabilities(config, capabilities);
         var snapshot = new WorkflowSnapshot(
             entry.Id,
@@ -1099,6 +1104,24 @@ public sealed class WorkflowRegistry(Store store, Settings settings)
                         )
                             ? settings.PageReaderDestinationHash(workflow.PageReader!)
                             : null,
+                    };
+                // NewVersion and Clone must produce an editable draft even when a retained
+                // evaluation no longer authorizes automation. Never change the source release.
+                if (
+                    copyStoredBinding
+                    && workflow.Capabilities
+                        is {
+                            Quality: { AutoApprove: true } quality,
+                            Training: { } training
+                        } inherited
+                    && TrainingClassifier.NeedsReevaluation(TrainingStore.Resolve(training))
+                )
+                    workflow = workflow with
+                    {
+                        Capabilities = inherited with
+                        {
+                            Quality = quality with { AutoApprove = false },
+                        },
                     };
                 entry = entry with { Workflow = workflow };
                 entry = ValidateClassifierBinding(entry, workflow, publishing, copyStoredBinding);

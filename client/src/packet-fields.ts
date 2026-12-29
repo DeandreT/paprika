@@ -6,6 +6,7 @@ import { MatButtonModule } from "@angular/material/button";
 import { firstValueFrom } from "rxjs";
 import { Packet, Page } from "./models";
 import { apiError } from "./workflow-store";
+import { ClaimUnavailable, GuidedReferences } from "./guided-references";
 import { Category, Evidence, ExtractionHistory, ExtractionRun, ReviewedField, correctionLabels, normalizedValue, pageHash, reviewDocuments, selectedSpan } from "./field-review";
 
 interface Draft {
@@ -27,6 +28,8 @@ export class PacketFieldsComponent implements OnChanges, OnDestroy {
   packet = input.required<Packet>();
   documentId = input("");
   includeAdHoc = input(false);
+  guided = input(false);
+  private references = inject(GuidedReferences);
   refreshVersion = input(0);
   disabled = input(false);
   editingChanged = output<boolean>();
@@ -193,17 +196,26 @@ export class PacketFieldsComponent implements OnChanges, OnDestroy {
         if (!this.current(draft) || this.disabled()) return;
       }
       // Permission gates dispatch, not the outcome of a request already sent.
-      const response = await firstValueFrom(this.http.post<{ packet: Packet }>(
+      const submit = () => firstValueFrom(this.http.post<{ packet: Packet }>(
         `/api/extraction/${encodeURIComponent(draft.packetId)}/corrections`,
         { runId: draft.runId, revision: draft.revision, documentId: draft.documentId, field: draft.field.definition.name,
           category, reason, value, evidence },
         { headers: { "X-paprika": "1" } },
       ));
+      // A correction closes this revision's task. Guided review claims the current
+      // revision on each save; linked reviews use only their explicit lease.
+      const response = this.guided()
+        ? await this.references.withClaim(this.packet(), () => this.current(draft) && !this.disabled(), submit)
+        : await submit();
       if (!this.current(draft) || response.packet.id !== draft.packetId || response.packet.revision !== draft.revision + 1) return;
       this.resetDraft();
       this.saved.emit(response.packet);
     } catch (e) {
       if (!this.current(draft)) return;
+      if (e instanceof ClaimUnavailable) {
+        this.error.set("Correction not saved. Your edits are still here. Retry when review access is available.");
+        return;
+      }
       this.conflict.set(e instanceof HttpErrorResponse && (e.status === 409 || e.status === 0));
       this.error.set(apiError(e, "Could not confirm the field correction."));
     } finally {

@@ -404,7 +404,8 @@ public sealed class TrainingStore
             throw new WorkflowException(409, "Model hash changed.");
         if (string.IsNullOrWhiteSpace(actor))
             throw new WorkflowException(403, "A server-resolved actor is required.");
-        if (model.Artifact.Synthetic || model.Artifact.Evaluation.Status != "held-out")
+        TrainingClassifier.RequireRouteEvaluation(model.Artifact);
+        if (model.Artifact.Synthetic)
             throw new WorkflowException(
                 400,
                 "Only a real-data model with held-out evaluation can be approved."

@@ -25,6 +25,8 @@ Use the packet’s 32 lowercase hexadecimal ID and positive revision, not the ta
 
 ## Download an approved revision
 
+An approved revision can still need reference verification. In an explicitly reopened linked review, check the selected document’s reference and verify the matching record for each document. In Advanced, use **References and connections**. If another reviewer verified the records, choose **Refresh release checks**. Downloads become available on the same revision without approving again.
+
 In a linked review and in the Guided and Advanced workspaces, PDF and ZIP links include `?revision=<packet-revision>`. If someone saves a correction, the old links return `409 Conflict` even if a merge removed the document. Reload the review, check the current packet and use its new links after approval. A URL without `revision` requests the current eligible output, not a historical copy.
 
 ## Focused checks
