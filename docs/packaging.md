@@ -4,6 +4,8 @@ One .NET process serves the Angular UI, PDF preview worker, API and OpenAPI on `
 
 ## Build from source
 
+The formatter requires LF line endings for `.cs`, `.csproj` and `.slnx` files. Fresh checkouts use the repository’s `.gitattributes` rules. Existing Windows checkouts can still contain CRLF even when `git status` is clean. If formatting fails only on line endings, preserve your work and build from a fresh checkout of this revision. No global Git settings need to change.
+
 Install PowerShell 7, the .NET 10 SDK, and Bun 1.4.5. From the repository root, in a shell without provider credentials:
 
 ```powershell
