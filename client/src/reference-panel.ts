@@ -22,17 +22,30 @@ export class ReferencePanelComponent {
   receiptIds: Record<string, string> = {}; receiptStatuses: Record<string, string> = {};
   constructor() { effect(() => { const id=this.packetId(); this.revision(); void this.refresh(id); }); }
   private async run(action: () => Promise<void>) { if(this.busy()) return; this.busy.set(true); this.error.set(''); this.notice.set(''); try { await action(); this.refreshed.emit(); } catch(e: unknown) { const error=e as { error?: { error?: string }; message?: string }; this.error.set(error.error?.error || error.message || 'Request failed.'); } finally { this.busy.set(false); } }
+  private generation = 0;
+  releaseBlocker = signal<string | null>(null);
   async refresh(id = this.packetId()) {
+    const revision = this.revision(), generation = ++this.generation;
+    this.results.set([]);
+    this.releaseBlocker.set('unconfirmed');
+    this.error.set('');
     try {
       const [datasets,connectors,deliveries,results] = await Promise.all([
         firstValueFrom(this.http.get<Dataset[]>('/api/references/datasets')).catch(() => [] as Dataset[]),
         firstValueFrom(this.http.get<Connector[]>('/api/connectors/')).catch(() => [] as Connector[]),
         firstValueFrom(this.http.get<Delivery[]>('/api/connectors/deliveries', { params: id ? {packetId:id} : {} })).catch(() => [] as Delivery[]),
-        id ? firstValueFrom(this.http.get<ReferenceResult[]>('/api/references/packets/'+encodeURIComponent(id))) : Promise.resolve([] as ReferenceResult[]),
+        id ? firstValueFrom(this.http.get<{ packetId: string; revision: number; results: ReferenceResult[]; releaseBlocker: string | null }>(
+          '/api/references/packets/'+encodeURIComponent(id)+'/review', { params: { revision } },
+        )) : Promise.resolve(null),
       ]);
-      if(id!==this.packetId())return;
-      this.datasets.set(datasets);this.connectors.set(connectors);this.deliveries.set(deliveries);this.results.set(results.filter(r=>r.revision===this.revision()));
-    } catch { this.error.set('Reference and connector data could not be loaded. Administrative access may be required.'); }
+      if (generation !== this.generation || id !== this.packetId() || revision !== this.revision()) return;
+      if (results && (results.packetId !== id || results.revision !== revision)) throw new Error('Revision changed.');
+      this.datasets.set(datasets);this.connectors.set(connectors);this.deliveries.set(deliveries);
+      this.releaseBlocker.set(results?.releaseBlocker ?? null);
+      this.results.set(results?.results.filter(r => r.packetId === id && r.revision === revision) ?? []);
+    } catch {
+      if (generation === this.generation) this.error.set('Could not confirm current reference checks. Refresh the packet and check access.');
+    }
   }
   createDataset() { return this.run(async()=> { const entries: unknown=JSON.parse(this.entriesJson); if(!Array.isArray(entries))throw new Error('Entries must be a JSON array.'); await firstValueFrom(this.http.post('/api/references/datasets',{id:this.datasetId,name:this.datasetName,synthetic:this.synthetic,entries},{headers:this.headers})); await this.refresh();this.notice.set('Immutable dataset version created. Pin its ID, version and hash in a workflow reference policy.'); }); }
   lookup() { const packetId=this.packetId(),revision=this.revision(); return this.run(async()=>{await firstValueFrom(this.http.post('/api/references/packets/'+encodeURIComponent(packetId)+'/lookup',{packetId,revision},{headers:this.headers}));await this.refresh();}); }

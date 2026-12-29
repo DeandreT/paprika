@@ -94,6 +94,12 @@ public sealed class OperationsApiTests
         claim.EnsureSuccessStatusCode();
         using var success = await client.PostAsJsonAsync($"{url}/corrections", request);
         success.EnsureSuccessStatusCode();
+        var closed = Assert.Single(
+            (await client.GetFromJsonAsync<OperationsTask[]>("/api/operations-platform/tasks"))!,
+            t => t.Id == task.Id
+        );
+        Assert.Equal("completed", closed.State);
+        Assert.Equal("field corrected", closed.Outcome);
         var after = (await client.GetFromJsonAsync<ExtractionHistoryResponse>(url))!;
         Assert.Null(after.CurrentConfiguredRunId);
         Assert.Equal("alice", Assert.Single(after.Corrections).GetProperty("actor").GetString());

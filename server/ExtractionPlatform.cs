@@ -1088,6 +1088,7 @@ public static class ExtractionPlatform
             }
         );
         ExtractionStorage.Insert(q, "run", result.Id, result);
+        operations?.RecordReview(c, tx, packet.Id, packet.Revision, actor, "field corrected");
         packet.Revision++;
         packet.Status = "review";
         packet.Audit.Add(

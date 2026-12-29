@@ -59,6 +59,14 @@ test('real UI dataset and PDF reference lookup survive approval but a corrected 
   expect(packet.workflow.capabilities.reference.datasetHash).toBe(dataset.hash);
   expect((await request.get(`/api/packets/${queued.id}/export`)).status()).toBe(409);
 
+  const linked = await page.context().newPage();
+  await linked.goto(`/?review=${packet.id}&revision=${packet.revision}`);
+  const checks = linked.getByRole('region', { name: 'Selected document reference' });
+  await expect(checks).toContainText('candidate');
+  await expect(checks.getByRole('button', { name: 'Verify record' })).toBeEnabled();
+  await expect(linked.locator('app-reference-panel')).toHaveCount(0);
+  await linked.close();
+
   await menuAction(page, 'platform-toggle');
   await page.getByRole('button', { name: 'References and connections', exact: true }).click();
   await expect(panel).toContainText('candidate');

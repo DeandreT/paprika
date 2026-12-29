@@ -1,8 +1,10 @@
-import { Component, EventEmitter, Input, OnInit, Output, inject, signal } from "@angular/core";
+import { Component, DestroyRef, EventEmitter, Input, OnInit, Output, inject, signal } from "@angular/core";
 import { DatePipe } from "@angular/common";
 import { FormsModule } from "@angular/forms";
 import { HttpClient, HttpErrorResponse } from "@angular/common/http";
 import { firstValueFrom } from "rxjs";
+import type { Packet } from "./models";
+import { ReviewLink, reviewUrl } from "./reviewer-link";
 
 interface Identity { name: string; roles: string[]; workflows: string[]; administrator: boolean; }
 export interface Session { mode: string; authenticated: boolean; identity: Identity | null; }
@@ -21,6 +23,70 @@ interface PurgePlan { packetId: string; eligible: boolean; blockers: string[]; }
   styleUrl: "./operations-panel.css",
 })
 export class OperationsPanelComponent implements OnInit {
+  @Input() link: ReviewLink | null = null;
+  @Input() editing = false;
+  @Input() saving = false;
+  @Output() selected = new EventEmitter<Packet | null>();
+  readonly reviewUrl = reviewUrl;
+  readonly result = signal("");
+  readonly nextReview = signal("");
+  readonly expired = signal(false);
+  private leaseTimer?: ReturnType<typeof setTimeout>;
+  private destroy = inject(DestroyRef);
+
+  constructor() {
+    this.destroy.onDestroy(() => clearTimeout(this.leaseTimer));
+  }
+
+  canEditLinked(): boolean {
+    const task = this.tasks()[0];
+    const session = this.session();
+    return !!task && !!session?.authenticated && !this.busy() && !this.expired() && this.canReview()
+      && (this.administrator() || !!session.identity?.workflows.includes(task.workflowId))
+      && (session.mode === "local" || this.owned(task));
+  }
+
+  private showTask(task: ReviewTask): void {
+    this.tasks.set([task]);
+    clearTimeout(this.leaseTimer);
+    this.expired.set(false);
+    if (this.owned(task) && task.leaseUntil) {
+      this.leaseTimer = setTimeout(() => this.expired.set(true), Math.max(0, Date.parse(task.leaseUntil) - Date.now()));
+    }
+  }
+
+  finish(packet: Packet): void {
+    this.tasks.set([]);
+    clearTimeout(this.leaseTimer);
+    this.expired.set(false);
+    this.nextReview.set(packet.status === "review" ? reviewUrl(packet.id, packet.revision) : "");
+    this.result.set(packet.status === "approved"
+      ? `Review complete. Packet approved at revision ${packet.revision}.`
+      : `Review complete for this revision. Returned for correction at revision ${packet.revision}; approval is still required.`);
+  }
+
+  private async loadLinked(link: ReviewLink): Promise<void> {
+    const { packetId, revision } = link;
+    const packet = await firstValueFrom(this.http.get<Packet>(`/api/packets/${encodeURIComponent(packetId)}`));
+    if (packet.id !== packetId) throw new Error("Review unavailable. Check the link.");
+    if (packet.revision !== revision || !["review", "approved"].includes(packet.status)) {
+      if (packet.revision > revision && ["review", "approved"].includes(packet.status)) {
+        const approved = packet.status === "approved";
+        if (!approved) this.nextReview.set(reviewUrl(packet.id, packet.revision));
+        this.result.set(`This link is stale. Review closed for the requested revision. Revision ${packet.revision} ${approved ? 'is approved' : 'requires review'}.`);
+      } else this.result.set("This revision is not available for review.");
+      return;
+    }
+    const tasks = await firstValueFrom(this.http.get<ReviewTask[]>(`${this.base}/tasks`, { params: { packetId } }));
+    const task = tasks.find(t => t.packetId === packetId && t.packetRevision === revision && t.workflowId === packet.workflow?.id);
+    if (!task || !["available", "claimed"].includes(task.state)) {
+      this.result.set(`Review closed or unavailable. Packet status: ${packet.status}.`);
+      return;
+    }
+    this.showTask(task);
+    this.selected.emit(packet);
+  }
+
   @Input() packetId = "";
   @Input() revision = 0;
   @Output() refreshed = new EventEmitter<void>();
@@ -45,6 +111,10 @@ export class OperationsPanelComponent implements OnInit {
   visibleTasks(): ReviewTask[] { return this.tasks().filter(t => this.showAll || t.packetId === this.packetId); }
   owned(task: ReviewTask): boolean { return task.state === "claimed" && task.claimedBy === this.session()?.identity?.name; }
   async ngOnInit(): Promise<void> { await this.refresh(); }
+  reload(): void {
+    if (this.link) window.location.reload();
+    else void this.refresh();
+  }
   async refresh(): Promise<void> {
     await this.run(async () => {
       const session = await firstValueFrom(this.http.get<Session>(`${this.base}/session`));
@@ -54,6 +124,7 @@ export class OperationsPanelComponent implements OnInit {
     });
   }
   private async load(): Promise<void> {
+    if (this.link) return this.loadLinked(this.link);
     const [tasks, stats] = await Promise.all([
       firstValueFrom(this.http.get<ReviewTask[]>(`${this.base}/tasks`)),
       firstValueFrom(this.http.get<Stats>(`${this.base}/stats`)),
@@ -72,13 +143,25 @@ export class OperationsPanelComponent implements OnInit {
   async signOut(): Promise<void> {
     await this.run(async () => {
       await firstValueFrom(this.http.delete(`${this.base}/session`, { headers: { "X-paprika": "1" } }));
+      if (this.link) {
+        this.selected.emit(null);
+        this.nextReview.set(""); this.result.set(""); this.expired.set(false);
+        clearTimeout(this.leaseTimer);
+      }
       this.session.set(null); this.tasks.set([]); this.stats.set(null); this.retention.set(null); this.plan.set(null); this.refreshed.emit();
     });
     await this.refresh();
   }
   async change(task: ReviewTask, action: "claim" | "renew" | "release"): Promise<void> {
     await this.run(async () => {
-      await firstValueFrom(this.http.post(`${this.base}/tasks/${encodeURIComponent(task.id)}/${action}`, { revision: task.revision, leaseSeconds: this.leaseSeconds }, { headers: { "X-paprika": "1" } }));
+      const updated = await firstValueFrom(this.http.post<ReviewTask>(`${this.base}/tasks/${encodeURIComponent(task.id)}/${action}`,
+        { revision: task.revision, leaseSeconds: this.link ? undefined : this.leaseSeconds }, { headers: { "X-paprika": "1" } }));
+      if (this.link) {
+        if (updated.id !== task.id || updated.packetId !== this.link.packetId || updated.packetRevision !== this.link.revision)
+          throw new Error("Review changed. Refresh before continuing.");
+        this.showTask(updated);
+        return;
+      }
       await this.load(); this.refreshed.emit();
     });
   }
@@ -116,7 +199,21 @@ export class OperationsPanelComponent implements OnInit {
     if (this.busy()) return;
     this.busy.set(true); this.error.set("");
     try { await action(); }
-    catch (error) { this.error.set(error instanceof HttpErrorResponse ? error.error?.error ?? `Operation failed (${error.status}). Refresh before retrying.` : error instanceof Error ? error.message : "Operation failed."); }
+    catch (error) {
+      if (this.link && this.tasks().length) {
+        this.tasks.set([]);
+        clearTimeout(this.leaseTimer);
+        this.expired.set(false);
+      }
+      if (this.link && error instanceof HttpErrorResponse) {
+        const message = error.status === 401 ? "Sign in again to access this review."
+          : error.status === 403 ? "Access forbidden for this review."
+          : error.status === 404 ? "Review unavailable. It may be archived, missing or outside your access."
+          : error.status === 409 ? "The task, claim or revision changed."
+          : "Could not confirm review access.";
+        this.error.set(`${message} ${this.editing ? 'Copy any unsaved edits first. ' : ''}Refresh to retry.`);
+      } else this.error.set(error instanceof HttpErrorResponse ? error.error?.error ?? `Operation failed (${error.status}). Refresh before retrying.` : error instanceof Error ? error.message : "Operation failed.");
+    }
     finally { this.busy.set(false); }
   }
 }

@@ -19,6 +19,7 @@
   </details>
   @if (packetId()) {
     <h4>Current revision {{revision()}} reference checks</h4>
+    @if (releaseBlocker() === 'clarification') { <p role="status">On hold. Resolve the clarification in packet review before approval.</p> }
     <button type="button" (click)="lookup()" [disabled]="busy()">Lookup current document references</button>
     @for (result of results(); track result.documentId) {
       <article><strong>{{result.reference || '(no reference)'}}</strong> · {{result.status}} @if(result.synthetic) { <strong> SYNTHETIC</strong> }
@@ -39,7 +40,7 @@
     @for(connector of connectors();track connector.id) {
       <article><strong>{{connector.id}}</strong> · {{connector.kind}}
         @if(connector.kind==='folderIntake') { <button type="button" (click)="scan(connector)" [disabled]="busy()">Scan and import approved folder</button> }
-        @if(connector.kind==='folderExport' || connector.kind==='httpDelivery') { <button type="button" (click)="deliver(connector)" [disabled]="busy() || !packetId()">Queue real delivery of current approved revision</button> }
+        @if(connector.kind==='folderExport' || connector.kind==='httpDelivery') { <button type="button" (click)="deliver(connector)" [disabled]="busy() || !packetId() || !!releaseBlocker()">Queue real delivery of current approved revision</button> }
       </article>
     } @empty { <p>No connectors configured.</p> }
     @for(item of imports();track $index) {

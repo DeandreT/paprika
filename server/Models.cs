@@ -28,6 +28,11 @@ public sealed class Packet
     public WorkflowSelection? IntakeSelection { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    )]
+    public Clarification? Clarification { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
     )]
     public bool MailboxReviewRequired { get; set; }
@@ -167,7 +172,12 @@ public sealed record Audit(
 
 public sealed record Processing(string Stage, string? Model = null, long? ElapsedMs = null);
 
-public sealed record ReviewRequest(int Revision, List<Document>? Documents, bool Approve);
+public sealed record ReviewRequest(
+    int Revision,
+    List<Document>? Documents,
+    bool Approve,
+    ClarificationChange? Clarification = null
+);
 
 public sealed record RevisionRequest(int Revision);
 

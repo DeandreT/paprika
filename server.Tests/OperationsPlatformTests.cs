@@ -340,6 +340,50 @@ public sealed class OperationsPlatformTests : IDisposable
     }
 
     [Fact]
+    public void ApprovedCorrectionClosesOnlyItsRevisionAndRequiresFreshApproval()
+    {
+        var config = Config(shared: true);
+        var store = new Store(config);
+        var operations = new OperationsPlatformStore(store, config);
+        var first = new Page();
+        var second = new Page();
+        var packet = new Packet
+        {
+            Status = "approved",
+            Pages = [first, second],
+            Documents = [new Document { PageIds = [first.Id, second.Id] }],
+        };
+        store.Save(packet);
+        var reviewer = Reviewer(packet, "reviewer");
+        var task = operations.OpenReview(packet.Id, packet.Revision, reviewer);
+        operations.Change(task.Id, new(task.Revision), reviewer, "claim");
+        var split = new ReviewRequest(
+            packet.Revision,
+            [new Document { PageIds = [first.Id] }, new Document { PageIds = [second.Id] }],
+            true
+        );
+        var invalid = split with { Documents = [new Document { PageIds = [first.Id, first.Id] }] };
+        Assert.Equal(400, store.Review(packet.Id, invalid, reviewer.Name, operations).Code);
+        Assert.Equal("claimed", Assert.Single(operations.Tasks(reviewer)).State);
+        var corrected = store.Review(packet.Id, split, reviewer.Name, operations);
+        Assert.Equal("review", corrected.Packet?.Status);
+        Assert.Equal(409, store.Review(packet.Id, split, reviewer.Name, operations).Code);
+        var tasks = operations.Tasks(reviewer);
+        var closed = Assert.Single(tasks, t => t.Id == task.Id);
+        Assert.Equal("completed", closed.State);
+        Assert.Null(closed.ClaimedBy);
+        Assert.Null(closed.LeaseUntil);
+        var next = Assert.Single(tasks, t => t.State == "available");
+        Assert.Equal(packet.Revision + 1, next.PacketRevision);
+        var approval = split with { Revision = next.PacketRevision };
+        Assert.Equal(409, store.Review(packet.Id, approval, reviewer.Name, operations).Code);
+        operations.Change(next.Id, new(next.Revision), reviewer, "claim");
+        var approved = store.Review(packet.Id, approval, reviewer.Name, operations);
+        Assert.Equal("approved", approved.Packet?.Status);
+        Assert.All(operations.Tasks(reviewer), t => Assert.Equal("completed", t.State));
+    }
+
+    [Fact]
     public void MutationGuardAllowsRecoveryButRespectsAnotherActiveApprovedCorrectionClaim()
     {
         var config = Config(shared: true);

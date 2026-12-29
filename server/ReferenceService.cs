@@ -817,9 +817,10 @@ public sealed class ReferenceService
         var results = CurrentResults(c, tx, packet, connectors);
         var verified = AllVerified(packet, results, allowSynthetic: true);
         var blocker =
-            packet.Status == "approved"
+            packet.Clarification is { Resolution: null } ? "clarification"
+            : packet.Status == "approved"
                 ? PlatformReleaseGate.Blocker(c, tx, packet, connectors, verified)?.Kind
-                : "approval";
+            : "approval";
         using var q = c.CreateCommand();
         q.Transaction = tx;
         q.CommandText =
