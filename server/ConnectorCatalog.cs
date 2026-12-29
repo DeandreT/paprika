@@ -32,7 +32,7 @@ public sealed class ConnectorCatalog(IConfiguration configuration)
                 s.Key,
                 s["Kind"] ?? "",
                 s["Kind"] != "graphMailbox" || GraphMailboxOptions.Enabled(s),
-                s["Kind"] == "httpDelivery"
+                s["Kind"] is "httpDelivery" or "processorNotification"
             ))
             .ToArray();
 

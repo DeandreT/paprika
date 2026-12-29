@@ -42,6 +42,7 @@ public sealed class Packet
     )]
     public long? MailboxReceiptSequence { get; set; }
     internal GraphSubmission? MailboxSubmission { get; init; }
+    internal Submission? ProcessorSubmission { get; init; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public WorkflowSnapshot EffectiveWorkflow => Workflow ?? WorkflowRegistry.Legacy(Mode);

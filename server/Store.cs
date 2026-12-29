@@ -37,6 +37,11 @@ public sealed class Store
             "CREATE TABLE IF NOT EXISTS queue_work(kind TEXT NOT NULL,id TEXT NOT NULL,work_id TEXT NOT NULL,PRIMARY KEY(kind,id)); CREATE TABLE IF NOT EXISTS replayed_letters(id TEXT PRIMARY KEY,queued_at TEXT NOT NULL);";
         q.ExecuteNonQuery();
         InitializeProviderWaits(c);
+        if (config.GetValue<bool>("paprika:Processor:Enabled"))
+        {
+            SubmissionStore.Initialize(c);
+            EventStore.Initialize(c);
+        }
         Workflows = new WorkflowRegistry(this, new Settings(config));
         Workflows.Initialize();
     }
@@ -203,7 +208,7 @@ public sealed class Store
     {
         using var c = Open();
         using var tx = c.BeginTransaction();
-        if (key is not null && ReadIntakeReplay(c, tx, packet, key, selection) is { } replay)
+        if (ReadIntakeReplay(c, tx, packet, key, selection) is { } replay)
             return replay;
         using var q = c.CreateCommand();
         q.Transaction = tx;
@@ -222,6 +227,11 @@ public sealed class Store
         }
         // A lost acknowledgement must never orphan the source receipt or queue a second packet.
         packet.MailboxSubmission?.Accept(c, tx, packet);
+        if (packet.ProcessorSubmission is { } submission)
+        {
+            submission.Accept(c, tx, packet.Id);
+            EventStore.Accept(c, tx, packet, submission.Client, Configuration);
+        }
         PacketArtifacts.PublishOriginals(packet);
         q.CommandText = "INSERT INTO packets VALUES($id,$json)";
         q.Parameters.AddWithValue("$id", packet.Id);
@@ -246,7 +256,7 @@ public sealed class Store
         WorkflowSelection selection
     )
     {
-        if (key is null)
+        if (key is null && packet.ProcessorSubmission is null)
             return null;
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
@@ -257,10 +267,14 @@ public sealed class Store
         SqliteConnection db,
         SqliteTransaction tx,
         Packet submitted,
-        string key,
+        string? key,
         WorkflowSelection? selection
     )
     {
+        if (submitted.ProcessorSubmission is { } submission)
+            return submission.Replay(db, tx, submitted, selection);
+        if (key is null)
+            return null;
         using var q = db.CreateCommand();
         q.Transaction = tx;
         q.CommandText = "SELECT fingerprint, packet_id FROM intake_keys WHERE key=$key";
