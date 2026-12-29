@@ -1,6 +1,5 @@
 import importlib.util
 from contextlib import closing
-import os
 import sqlite3
 import tempfile
 import unittest
@@ -13,8 +12,7 @@ spec.loader.exec_module(probe)
 
 class LegacyRecordEvidenceTests(unittest.TestCase):
     def test_exact_json_preservation_allows_new_rows_but_detects_changed_or_missing_history(self):
-        temp_root = Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'opencode' if 'LOCALAPPDATA' in os.environ else None
-        with tempfile.TemporaryDirectory(dir=temp_root) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "jobs.sqlite"
             with closing(sqlite3.connect(db)) as c, c:
                 c.executescript("CREATE TABLE packets(id TEXT, json TEXT); CREATE TABLE revisions(packet_id TEXT, revision INTEGER, json TEXT); CREATE TABLE artifacts(packet_id TEXT, name TEXT, json TEXT); INSERT INTO packets VALUES('p','{\"status\":\"approved\"}'); INSERT INTO revisions VALUES('p',1,'{\"status\":\"review\"}'); INSERT INTO artifacts VALUES('p','prediction','{\"type\":\"bol\"}');")

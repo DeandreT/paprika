@@ -47,6 +47,12 @@ jobs:
           python --version
           if ($LASTEXITCODE) { throw 'Python is required.' }
           ./scripts/packaging/test-assembly.ps1
+      - name: Check legacy record preservation
+        working-directory: candidate
+        timeout-minutes: 2
+        run: |
+          python -I -B -m unittest discover -s tests -p test_legacy_records.py
+          if ($LASTEXITCODE) { throw 'Legacy record checks failed.' }
       - name: Package previous revision with its own script
         working-directory: previous
         run: ./scripts/publish.ps1 -OutputDirectory "$env:RUNNER_TEMP/previous package"
