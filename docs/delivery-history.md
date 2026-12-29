@@ -1,0 +1,18 @@
+# Investigate a connector delivery
+
+Open **Platform tools / sign in → References and connections → Actual delivery ledger**. With a packet open, the ledger shows its deliveries across revisions. Without a selection, it shows the connector ledger. Shared deployments require administrator access for this ledger. Match the packet, revision, destination and SHA-256 before acting. **Configured connectors** can queue a real export of the current approved revision; it is not a preview. Queueing the same destination and revision again returns the original job.
+
+Choose **View delivery history** on a job. Events are newest first and times are UTC. Use **Refresh history** for a fresh snapshot or **Load older events** to continue through the previous snapshot.
+
+- **Queued:** The next eligible time is not a promised delivery time. Wait for the worker. Transient failures schedule automatic retries after 2, 4, 8 and 16 seconds from attempt completion. A fifth failed attempt stops automatic retries. An invalid configuration, changed approval or failed integrity check can stop delivery earlier.
+- **Failed:** Check approval, reference verification and the configured destination. Reconcile with the recipient before retrying if delivery is uncertain. **Retry same content and idempotency key** requeues only a failed job, preserves the attempt count and does not reset the automatic retry budget. The original binding, bytes and release checks still apply. A changed destination needs a newly approved revision. Do not delete an existing output to force a retry.
+- **Transport ACK:** The folder output was written or matched the frozen content, or the HTTP receiver acknowledged transport. This does **not** mean the business accepted it. Leave the receipt pending until an independent result arrives.
+- **Business receipt:** Enter the external receipt identifier (1–200 characters, not blank), select accepted or rejected, and record it once. Do not paste credentials, paths or message contents. A rejection is a business decision, not a failed transport to retry. Replaying the exact ID and status returns the original receipt; a different ID or status conflicts. Escalate mistakes for reconciliation.
+
+## Reading history by API
+
+Get the job ID from `GET /api/connectors/deliveries?packetId={packetId}`. Request `GET /api/connectors/deliveries/{id}/history?limit=25`. The result includes `delivery` (the existing job snapshot), `events`, `legacy`, `nextAttemptAt` (only for active scheduling), and `nextBefore`. Pass the returned `nextBefore` as `before` to read older events until the cursor is null. Limits are 1–100, default 25. `before` is a positive exclusive sequence, not a timestamp. Invalid bounds return 400; unknown jobs return 404.
+
+Each job has its own increasing sequence. `queued`, `manualRetry` and `receipt` capture operator transitions. `retryScheduled`, `failed` and `transportAck` are committed attempt outcomes; `startedAt` and `at` bracket the attempt, including preflight checks. `attempts` is cumulative. A scheduled retry includes `backoffSeconds`, `nextAttemptAt` and a safe reason. Check `delivery.receiptId` for the receipt reference and the `receipt` event for its time. Business status and transport acknowledgment are separate fields on `delivery`.
+
+Existing jobs can have incomplete history (`legacy: true`). Missing events are not reconstructed from counters or scheduler timestamps. A rolled-back attempt leaves no event, even if an external side effect occurred; receivers must still honor the original idempotency key. Keep the delivery ledger, history and output copies together for retention review. Recorded history blocks automatic packet deletion pending reconciliation.

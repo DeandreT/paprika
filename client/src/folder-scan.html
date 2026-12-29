@@ -1,0 +1,73 @@
+<section [attr.aria-label]="'Folder scan for ' + connectorId()" [attr.aria-busy]="busy()">
+  <button type="button" [disabled]="busy()" (click)="load()">Refresh scan</button>
+  @if (busy()) { <span role="status">Checking folder scan…</span> }
+  @if (error()) { <p role="alert">{{ error() }}</p> }
+  @if (scan(); as s) {
+    @let c = s.counts;
+    @if (s.scanId) {
+      <p role="status"><strong>{{ s.active ? 'Active scan' : 'Finished scan' }}</strong> · {{ c.total }} files · {{ c.remaining }} remaining · {{ c.unavailable }} unavailable<br>
+        {{ c.imported }} imported · {{ c.duplicate }} duplicate · {{ c.rejected }} rejected · {{ c.changed }} changed · {{ c.unsupported }} unsupported</p>
+      @if (s.selection; as selection) {
+        @if (selection.workflowId) {
+          <p>{{ selection.testRun ? 'Simulation draft' : 'Published workflow' }}: {{ selection.workflowId }} v{{ selection.workflowVersion }}
+            @if (selection.testRun) { · revision {{ selection.workflowRevision }} }
+          </p>
+        } @else { <p>Published default at each new acceptance. Existing matches keep their original workflow.</p> }
+      }
+    }
+    @if (!s.active) {
+      <p>List up to 10,000 top-level entries without importing. Originals stay in place. New or changed files need a rescan. Changing the workflow selection can import the same file again.</p>
+      <fieldset [disabled]="busy()">
+        <legend>Workflow for new files</legend>
+        <label>Selection
+          <select [(ngModel)]="mode">
+            <option value="default">Published default at each acceptance</option>
+            <option value="published">Exact published version</option>
+            <option value="draft">Exact simulation draft</option>
+          </select>
+        </label>
+        @if (mode !== 'default') {
+          <label>Workflow ID <input maxlength="80" [(ngModel)]="workflowId"></label>
+          <label>Workflow version <input type="number" min="1" [(ngModel)]="version"></label>
+          @if (mode === 'draft') { <label>Draft revision <input type="number" min="1" [(ngModel)]="revision"></label> }
+        }
+        <button type="button" (click)="apply('start')" [disabled]="mode !== 'default' && (!workflowId.trim() || !version || (mode === 'draft' && !revision))">{{ s.scanId ? 'Rescan folder' : 'Start folder scan' }}</button>
+      </fieldset>
+    } @else {
+      <progress aria-label="Files checked" [max]="c.total || 1" [value]="c.total - c.remaining"></progress>
+      @if (s.blockedReason) {
+        <p role="alert">{{ s.blockedReason }} File details are hidden.</p>
+      } @else {
+        <p>Each batch checks up to 100 files. Retry unavailable files separately. Changed files need a rescan.</p>
+      }
+      <div class="actions">
+        <button type="button" (click)="apply('next')" [disabled]="busy() || !!s.blockedReason || !c.remaining">Import next batch</button>
+        <button type="button" (click)="apply('retryUnavailable')" [disabled]="busy() || !!s.blockedReason || !c.unavailable">Retry unavailable</button>
+        <button type="button" (click)="confirming.set(true)" [disabled]="busy() || confirming()">Finish scan</button>
+      </div>
+      @if (confirming()) {
+        <p role="alert">Finish and clear file details? {{ c.remaining }} pending, {{ c.unavailable }} unavailable, {{ c.rejected }} rejected and {{ c.changed }} changed files will not be retried. Imported packets stay saved.</p>
+        <div class="actions">
+          <button type="button" (click)="apply('finish')">Confirm finish</button>
+          <button type="button" (click)="confirming.set(false)">Keep scan open</button>
+        </div>
+      }
+      @if (!s.blockedReason) {
+        <div class="actions">
+          <button type="button" [disabled]="busy()" (click)="load(1, !issues())">{{ issues() ? 'Show all files' : 'Show issues only' }}</button>
+          <button type="button" [disabled]="busy() || s.page === 1" (click)="load(s.page - 1, issues())">Previous files</button>
+          <button type="button" [disabled]="busy() || s.page * 50 >= s.matches" (click)="load(s.page + 1, issues())">Next files</button>
+        </div>
+        <p>Page {{ s.page }} · {{ s.matches }} {{ issues() ? 'issues' : 'files' }}</p>
+        <ul>
+          @for (row of s.results; track row.ordinal) {
+            <li>{{ row.ordinal }}. <bdi>{{ row.name }}</bdi> · <strong>{{ row.status }}</strong>
+              @if (row.packetId) { · Packet {{ row.packetId }} }
+              @if (row.error) { <div class="reason">{{ row.error }}</div> }
+            </li>
+          }
+        </ul>
+      }
+    }
+  }
+</section>

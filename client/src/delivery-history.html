@@ -1,0 +1,57 @@
+<section aria-label="Actual delivery ledger" [attr.aria-busy]="busy()">
+  <h4>Actual delivery ledger</h4>
+  <p>Transport acknowledgment confirms transfer, not business acceptance. All times are UTC.</p>
+  <button type="button" (click)="refresh()" [disabled]="busy()">Refresh deliveries</button>
+  @if (error()) { <p role="alert">{{error()}}</p> }
+  @for (job of jobs(); track job.id) {
+    <article>
+      <strong>{{job.connectorId}}</strong> · Revision {{job.revision}} · {{job.status}} · Attempts: {{job.attempts}}
+      <p>Packet {{job.packetId}} · Job {{job.id}}</p>
+      <p>Created {{job.createdAt | date:'yyyy-MM-dd HH:mm:ss':'UTC'}} by {{job.requestedBy || 'unknown'}}</p>
+      <p aria-live="polite">Transport ACK: {{job.transportAcknowledged ? 'yes' : 'no'}} · Business receipt: {{job.businessStatus}}
+        @if (job.receiptId) { · {{job.receiptId}} }
+        @if (job.receiptRecordedBy) { · Recorded by {{job.receiptRecordedBy}} }
+      </p>
+      <code>SHA-256: {{job.contentHash}}</code>
+      @if (job.error) { <p>{{job.error}}</p> }
+      <button type="button" (click)="show(job)" [disabled]="busy()">
+        {{history()?.delivery?.id === job.id ? 'Refresh history' : 'View delivery history'}}
+      </button>
+      @if (history(); as page) {
+        @if (page.delivery.id === job.id) {
+          <button type="button" (click)="history.set(null)" [disabled]="busy()">Close history</button>
+          @if (page.nextAttemptAt) {
+            <p role="status">Next attempt eligible {{page.nextAttemptAt | date:'yyyy-MM-dd HH:mm:ss':'UTC'}} UTC. Refresh history to check progress.</p>
+          }
+          @if (page.legacy) { <p>This job predates event tracking. Earlier events and their times may be unavailable.</p> }
+          <ol aria-label="Delivery events, newest first">
+            @for (event of page.events; track event.sequence) {
+              <li>
+                <strong>#{{event.sequence}} · {{labels[event.kind]}} {{event.businessStatus}}</strong>
+                <div>{{event.at | date:'yyyy-MM-dd HH:mm:ss.SSS':'UTC'}} UTC @if (event.actor) { · {{event.actor}} }</div>
+                @if (event.startedAt) { <div>Attempt {{event.attempts}} started {{event.startedAt | date:'yyyy-MM-dd HH:mm:ss.SSS':'UTC'}} UTC</div> }
+                @if (event.reason) { <div>{{event.reason}}</div> }
+                @if (event.backoffSeconds) { <div>Wait {{event.backoffSeconds}} seconds · due {{event.nextAttemptAt | date:'yyyy-MM-dd HH:mm:ss.SSS':'UTC'}} UTC</div> }
+              </li>
+            } @empty { <li>No recorded events.</li> }
+          </ol>
+          @if (page.nextBefore) { <button type="button" (click)="show(job, true)" [disabled]="busy()">Load older events</button> }
+        }
+      }
+      @if (job.status === 'failed' && (!packetId() || revision() === job.revision)) {
+        <button type="button" (click)="submit(job, 'retry')" [disabled]="busy()">Retry same content and idempotency key</button>
+      }
+      @if (job.transportAcknowledged && job.businessStatus === 'pending') {
+        <p>Only record an independent business receipt. The first result is permanent.</p>
+        <label>Business receipt ID <input [(ngModel)]="receiptIds[job.id]" maxlength="200" [disabled]="busy()"></label>
+        <label>Business result
+          <select [(ngModel)]="results[job.id]" [disabled]="busy()">
+            <option [ngValue]="undefined" disabled>Choose result</option>
+            <option value="accepted">Accepted</option><option value="rejected">Rejected</option>
+          </select>
+        </label>
+        <button type="button" (click)="submit(job, 'receipt')" [disabled]="busy() || !receiptIds[job.id]?.trim() || !results[job.id]">Record business receipt</button>
+      }
+    </article>
+  } @empty { @if (!busy() && !error()) { <p>No actual connector deliveries.</p> } }
+</section>

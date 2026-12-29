@@ -1,0 +1,11 @@
+:host { display: block; min-width: 0; overflow-wrap: anywhere; margin-block-start: .6rem; }
+fieldset { min-inline-size: 0; border: 1px solid var(--border, #aaa); border-radius: .5rem; }
+label { display: grid; gap: .3rem; margin-block: .6rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+button, select, input { font: inherit; box-sizing: border-box; min-width: 0; max-width: 100%; padding: .5rem; }
+button { cursor: pointer; white-space: normal; }
+button:disabled { cursor: default; opacity: .65; }
+progress { width: 100%; }
+.reason { white-space: pre-line; margin-block-start: .25rem; }
+ul { list-style: none; padding: 0; max-height: 22rem; overflow: auto; }
+li { padding-block: .4rem; border-top: 1px solid var(--border, #aaa); }
