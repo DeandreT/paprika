@@ -47,6 +47,8 @@ With both servers running, run `bun run test` from `tests/`, or `./scripts/verif
 
 ## Continuous integration
 
+[Windows package and recovery](../.github/workflows/windows-recovery.yml) runs on pull requests and pushes to `main` on `windows-2025`. With SDK 10.0.404 and Bun 1.4.5, it checks assembly guards and runs each checkout's own `scripts/publish.ps1`: the pinned historical commit and the candidate (the merge commit for a pull request). Packages stay on the runner. [Repeat the upgrade and recovery check locally](recovery.md#repeatable-isolated-verification) with two prebuilt packages; the check itself doesn't build anything.
+
 On pull requests and pushes to `main`, [Offline regression](../.github/workflows/regression.yml) runs the backend suite and Python discovery above, including paired evaluation. It also checks field review with `bun test tests/field-review.test.ts` from the repository root. It builds the production client and Linux API with .NET SDK 10.0.404 and Bun 1.4.5, then serves them together on loopback in local Simulation with disposable data. For the optional [real OCR tests](tesseract-ocr.md#run-the-real-ocr-tests), use a manual workflow run.
 
 To repeat the first Chromium selection from `tests/` against your isolated local servers, use the command below. For a single published app on port 5080, set `PAPRIKA_TEST_URL=http://127.0.0.1:5080` first. Leave screenshot, existing-packet and shared sign-in overrides unset. The Guided field correction test uses real task revisions but simulates the shared session in local mode. It doesn't test separate signed-in users in this run.
@@ -107,7 +109,7 @@ CI also starts a separate copy of the published app on `127.0.0.1:5081` in share
 ## Check a release
 
 - **Package acceptance:** [Publish the Windows package](packaging.md), install the test dependencies and Chromium as above, then free port 5080 and run `./scripts/acceptance.ps1` from the root. It starts and stops the package in Simulation using disposable data. Pass `-PackageDirectory` for a non-default build.
-- **Upgrade and recovery:** `./scripts/recovery-check.ps1 -SeedPackageDirectory <previous-package>` checks an upgrade from a previous package; `./scripts/durability-check.ps1` tests forced-stop recovery. See [backup and recovery](recovery.md) for prerequisites and what each check verifies.
+- **Upgrade and recovery:** `./scripts/recovery-check.ps1` with two packages and `-CandidateRevision` checks a pinned upgrade; `./scripts/durability-check.ps1` tests forced-stop recovery. See [backup and recovery](recovery.md#repeatable-isolated-verification) for the commands and prerequisites.
 - **Classification regression:** run the [synthetic classification benchmark](evaluation.md#synthetic-regression-suite). Use [independent held-out labels](evaluation.md#ground-truth) to measure real accuracy.
 
 ## Prepare a source release
