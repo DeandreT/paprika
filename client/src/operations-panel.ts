@@ -1,4 +1,4 @@
-import { Component, DestroyRef, EventEmitter, Input, OnInit, Output, inject, signal } from "@angular/core";
+import { Component, DestroyRef, EventEmitter, Input, OnChanges, OnInit, Output, inject, signal } from "@angular/core";
 import { DatePipe } from "@angular/common";
 import { FormsModule } from "@angular/forms";
 import { HttpClient, HttpErrorResponse } from "@angular/common/http";
@@ -14,6 +14,12 @@ interface Stats { total: number; available: number; claimed: number; completed: 
 interface Candidate { packetId: string; revision: number; eligible: boolean; reasons: string[]; }
 interface Retention { policy: { minimumAgeDays: number; executionEnabled: boolean }; executionMode: string; candidates: Candidate[]; }
 interface PurgePlan { packetId: string; eligible: boolean; blockers: string[]; }
+interface PurgePreview extends PurgePlan { revision: number; confirmed: boolean; }
+interface ScheduleDraft { revision: number; priority: number | null; due: string; }
+
+function localMinute(date: Date): string {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
 
 @Component({
   selector: "app-operations-panel",
@@ -22,7 +28,7 @@ interface PurgePlan { packetId: string; eligible: boolean; blockers: string[]; }
   templateUrl: "./operations-panel.html",
   styleUrl: "./operations-panel.css",
 })
-export class OperationsPanelComponent implements OnInit {
+export class OperationsPanelComponent implements OnInit, OnChanges {
   @Input() link: ReviewLink | null = null;
   @Input() editing = false;
   @Input() saving = false;
@@ -96,16 +102,24 @@ export class OperationsPanelComponent implements OnInit {
   tasks = signal<ReviewTask[]>([]);
   stats = signal<Stats | null>(null);
   retention = signal<Retention | null>(null);
-  plan = signal<PurgePlan | null>(null);
+  plan = signal<PurgePreview | null>(null);
   error = signal("");
   busy = signal(false);
   token = "";
   showAll = true;
   leaseSeconds = 900;
-  schedulePriority = 0;
-  scheduleDue = "";
-  confirmArchive = false;
-  confirmPurge = false;
+  drafts = new Map<string, ScheduleDraft>();
+  private archiveTarget: Pick<Candidate, "packetId" | "revision"> | null = null;
+  private previewGeneration = 0;
+
+  ngOnChanges(): void { this.clearConfirmations(); }
+
+  private clearConfirmations(): void {
+    this.previewGeneration++;
+    this.archiveTarget = null;
+    this.plan.set(null);
+  }
+
   administrator(): boolean { return this.session()?.identity?.administrator ?? false; }
   canReview(): boolean { return this.administrator() || (this.session()?.identity?.roles.includes("reviewer") ?? false); }
   visibleTasks(): ReviewTask[] { return this.tasks().filter(t => this.showAll || t.packetId === this.packetId); }
@@ -118,6 +132,10 @@ export class OperationsPanelComponent implements OnInit {
   async refresh(): Promise<void> {
     await this.run(async () => {
       const session = await firstValueFrom(this.http.get<Session>(`${this.base}/session`));
+      if (!session.authenticated || !session.identity?.administrator || session.identity.name !== this.session()?.identity?.name) {
+        this.drafts.clear();
+        this.retention.set(null);
+      }
       this.session.set(session);
       if (!session.authenticated) { this.tasks.set([]); this.stats.set(null); this.retention.set(null); return; }
       await this.load();
@@ -129,6 +147,17 @@ export class OperationsPanelComponent implements OnInit {
       firstValueFrom(this.http.get<ReviewTask[]>(`${this.base}/tasks`)),
       firstValueFrom(this.http.get<Stats>(`${this.base}/stats`)),
     ]);
+    const drafts = new Map<string, ScheduleDraft>();
+    if (this.administrator()) {
+      for (const task of tasks) {
+        if (task.state !== "available" && task.state !== "claimed") continue;
+        const current = this.drafts.get(task.id);
+        drafts.set(task.id, current?.revision === task.revision ? current : {
+          revision: task.revision, priority: task.priority, due: localMinute(new Date(task.dueAt)),
+        });
+      }
+    }
+    this.drafts = drafts;
     this.tasks.set(tasks); this.stats.set(stats);
     if (this.administrator()) this.retention.set(await firstValueFrom(this.http.get<Retention>(`${this.base}/retention`)));
   }
@@ -148,7 +177,8 @@ export class OperationsPanelComponent implements OnInit {
         this.nextReview.set(""); this.result.set(""); this.expired.set(false);
         clearTimeout(this.leaseTimer);
       }
-      this.session.set(null); this.tasks.set([]); this.stats.set(null); this.retention.set(null); this.plan.set(null); this.refreshed.emit();
+      this.drafts.clear();
+      this.session.set(null); this.tasks.set([]); this.stats.set(null); this.retention.set(null); this.refreshed.emit();
     });
     await this.refresh();
   }
@@ -173,30 +203,62 @@ export class OperationsPanelComponent implements OnInit {
   }
   async schedule(task: ReviewTask): Promise<void> {
     await this.run(async () => {
-      if (!this.scheduleDue) throw new Error("Choose a due date first.");
-      await firstValueFrom(this.http.put(`${this.base}/tasks/${encodeURIComponent(task.id)}/schedule`, { revision: task.revision, priority: this.schedulePriority, dueAt: new Date(this.scheduleDue).toISOString() }, { headers: { "X-paprika": "1" } }));
+      const draft = this.drafts.get(task.id);
+      if (!draft || draft.revision !== task.revision) throw new Error("Task changed. Refresh before continuing.");
+      if (draft.priority === null || !Number.isInteger(draft.priority) || draft.priority < 0 || draft.priority > 100)
+        throw new Error("Choose a whole-number priority between 0 and 100.");
+      const due = new Date(draft.due);
+      if (!Number.isFinite(due.getTime()) || localMinute(due) !== draft.due)
+        throw new Error("Choose a valid local due date and time.");
+      // Preserve sub-minute precision and the original offset when only priority changes.
+      const dueAt = draft.due === localMinute(new Date(task.dueAt)) ? task.dueAt : due.toISOString();
+      await firstValueFrom(this.http.put(`${this.base}/tasks/${encodeURIComponent(task.id)}/schedule`,
+        { revision: task.revision, priority: draft.priority, dueAt }, { headers: { "X-paprika": "1" } }));
       await this.load();
     });
   }
+  confirmArchive(candidate: Candidate, checked: boolean): void {
+    this.clearConfirmations();
+    if (checked) this.archiveTarget = { packetId: candidate.packetId, revision: candidate.revision };
+  }
+  canArchive(candidate: Candidate): boolean {
+    return !!this.retention()?.policy.executionEnabled && candidate.eligible
+      && this.archiveTarget?.packetId === candidate.packetId && this.archiveTarget.revision === candidate.revision;
+  }
   async archive(candidate: Candidate): Promise<void> {
-    if (!this.confirmArchive) return;
+    if (!this.canArchive(candidate)) return;
     await this.run(async () => {
       await firstValueFrom(this.http.post(`${this.base}/retention/execute`, { packetId: candidate.packetId, revision: candidate.revision, confirmArchive: true }, { headers: { "X-paprika": "1" } }));
-      this.confirmArchive = false; await this.load(); this.refreshed.emit();
+      await this.load(); this.refreshed.emit();
     });
   }
-  async previewPurge(id: string): Promise<void> {
-    await this.run(async () => this.plan.set(await firstValueFrom(this.http.get<PurgePlan>(`${this.base}/retention/${encodeURIComponent(id)}/purge-plan`))));
+  async previewPurge({ packetId, revision }: Candidate): Promise<void> {
+    await this.run(async () => {
+      const generation = this.previewGeneration;
+      const plan = await firstValueFrom(this.http.get<PurgePlan>(`${this.base}/retention/${encodeURIComponent(packetId)}/purge-plan`));
+      if (generation !== this.previewGeneration) return;
+      if (plan.packetId !== packetId) throw new Error("Packet changed. Refresh before continuing.");
+      this.plan.set({ ...plan, revision, confirmed: false });
+    });
+  }
+  previewFor(candidate: Candidate): PurgePreview | null {
+    const plan = this.plan();
+    return plan?.packetId === candidate.packetId && plan.revision === candidate.revision ? plan : null;
+  }
+  canPurge(candidate: Candidate): boolean {
+    const preview = this.previewFor(candidate);
+    return !!this.retention()?.policy.executionEnabled && !!preview?.eligible && preview.confirmed;
   }
   async purge(candidate: Candidate): Promise<void> {
-    if (!this.confirmPurge || !this.plan()?.eligible || this.plan()?.packetId !== candidate.packetId) return;
+    if (!this.canPurge(candidate)) return;
     await this.run(async () => {
       await firstValueFrom(this.http.post(`${this.base}/retention/purge`, { packetId: candidate.packetId, revision: candidate.revision, confirmPermanentDeletion: true }, { headers: { "X-paprika": "1" } }));
-      this.confirmPurge = false; this.plan.set(null); await this.load(); this.refreshed.emit();
+      await this.load(); this.refreshed.emit();
     });
   }
   private async run(action: () => Promise<unknown>): Promise<void> {
     if (this.busy()) return;
+    this.clearConfirmations();
     this.busy.set(true); this.error.set("");
     try { await action(); }
     catch (error) {

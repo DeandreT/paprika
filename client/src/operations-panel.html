@@ -45,7 +45,13 @@
             }
           </div>
           @if (!link && administrator() && (task.state === 'available' || task.state === 'claimed')) {
-            <details><summary>Set priority and due date</summary><label>Priority <input type="number" min="0" max="100" [(ngModel)]="schedulePriority" /></label><label>Due <input type="datetime-local" [(ngModel)]="scheduleDue" /></label><button type="button" [disabled]="busy()" (click)="schedule(task)">Save schedule</button></details>
+            @if (drafts.get(task.id); as draft) {
+              <details><summary>Set priority and due date</summary>
+                <label>Priority <input type="number" min="0" max="100" [(ngModel)]="draft.priority" /></label>
+                <label>Due <input type="datetime-local" [(ngModel)]="draft.due" /></label>
+                <button type="button" [disabled]="busy()" (click)="schedule(task)">Save schedule</button>
+              </details>
+            }
           }
           <details><summary>Task history</summary>@for (event of task.history; track event.revision) { <p>{{ event.at | date:'medium' }} · {{ event.actor }} · {{ event.action }} @if (event.outcome) { · {{ event.outcome }} }</p> }</details>
         </article>
@@ -54,15 +60,20 @@
         <details><summary>Retention policy and preview</summary>
           <p>Minimum age: {{ policy.policy.minimumAgeDays }} days. Execution {{ policy.policy.executionEnabled ? 'enabled' : 'disabled' }}. {{ policy.executionMode }}.</p>
           <p class="muted">Archiving retains originals and history. Permanent deletion requires a separate server setting and a clear dependency check; review history, delivery snapshots and unregistered module dependencies block deletion.</p>
-          <label><input type="checkbox" [(ngModel)]="confirmArchive" /> Confirm logical archive of a selected eligible packet</label>
           @for (candidate of policy.candidates; track candidate.packetId) {
-            <article><strong>{{ candidate.packetId }}</strong><p>{{ candidate.eligible ? 'Eligible for archive' : candidate.reasons.join(' ') }}</p>
-              <button type="button" [disabled]="busy() || !candidate.eligible || !policy.policy.executionEnabled || !confirmArchive" (click)="archive(candidate)">Archive</button>
-              <button type="button" [disabled]="busy()" (click)="previewPurge(candidate.packetId)">Check permanent-deletion dependencies</button>
-              @if (plan(); as preview) { @if (preview.packetId === candidate.packetId) {
+            <article><strong>{{ candidate.packetId }}</strong> · revision {{ candidate.revision }}<p>{{ candidate.eligible ? 'Eligible for archive' : candidate.reasons.join(' ') }}</p>
+              @if (candidate.eligible && policy.policy.executionEnabled) {
+                <label><input type="checkbox" [disabled]="busy()" [ngModel]="canArchive(candidate)" (ngModelChange)="confirmArchive(candidate, $event)" /> Confirm logical archive of this packet</label>
+              }
+              <button type="button" [disabled]="busy() || !canArchive(candidate)" (click)="archive(candidate)">Archive</button>
+              <button type="button" [disabled]="busy()" (click)="previewPurge(candidate)">Check permanent-deletion dependencies</button>
+              @if (previewFor(candidate); as preview) {
                 <p>{{ preview.eligible ? 'Dependency check passed.' : preview.blockers.join(' ') }}</p>
-                @if (preview.eligible) { <label><input type="checkbox" [(ngModel)]="confirmPurge" /> Confirm irreversible deletion of this packet’s originals</label><button type="button" [disabled]="busy() || !confirmPurge" (click)="purge(candidate)">Permanently delete</button> }
-              } }
+                @if (preview.eligible) {
+                  <label><input type="checkbox" [disabled]="busy() || !policy.policy.executionEnabled" [(ngModel)]="preview.confirmed" /> Confirm irreversible deletion of this packet’s originals</label>
+                  <button type="button" [disabled]="busy() || !canPurge(candidate)" (click)="purge(candidate)">Permanently delete</button>
+                }
+              }
             </article>
           }
         </details>
