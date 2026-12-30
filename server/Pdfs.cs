@@ -42,7 +42,8 @@ public static class Pdfs
         bool jpg = ext is ".jpg" or ".jpeg" && header.StartsWith(new byte[] { 255, 216, 255 });
         if (!png && !jpg)
             throw new InvalidDataException();
-        using var codec = SkiaSharp.SKCodec.Create(path) ?? throw new InvalidDataException();
+        input.Position = 0;
+        using var codec = SkiaSharp.SKCodec.Create(input) ?? throw new InvalidDataException();
         if (
             codec.Info.Width < 1
             || codec.Info.Height < 1

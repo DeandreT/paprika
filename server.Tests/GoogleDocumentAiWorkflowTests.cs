@@ -22,7 +22,7 @@ public sealed class GoogleDocumentAiWorkflowTests
     [Fact]
     public async Task ClassifierAcceptsASelectedImageAndHistoricalReviewSurvivesPinRemoval()
     {
-        await using var app = new App();
+        await using var app = new App(longImagePath: true);
         using var client = app.Api();
         var catalog = await Catalog(client);
         var provider = Assert.Single(catalog.ClassifierProviders, info => info.Id == Provider);
@@ -59,6 +59,11 @@ public sealed class GoogleDocumentAiWorkflowTests
         );
         Assert.Equal("image/png", call.MimeType);
         Assert.Equal(scan, call.Content);
+        var store = app.Services.GetRequiredService<Store>();
+        var packet = store.Get(accepted.Id)!;
+        var path = store.SourcePath(packet, Assert.Single(packet.Sources));
+        Assert.True(path.Length > 260);
+        Assert.Equal(scan, File.ReadAllBytes(path));
 
         using var approved = await client.PutAsJsonAsync(
             $"/api/packets/{review.Id}/review",
@@ -325,13 +330,28 @@ public sealed class GoogleDocumentAiWorkflowTests
         return buffer.ToArray();
     }
 
-    private sealed class App(bool configured = true) : WebApplicationFactory<Program>
+    private sealed class App(bool configured = true, bool longImagePath = false)
+        : WebApplicationFactory<Program>
     {
         private readonly string root = Path.Combine(
             Path.GetTempPath(),
             "opencode",
             "paprika-document-ai-workflow-" + Guid.NewGuid().ToString("N")
         );
+
+        private string DataDirectory
+        {
+            get
+            {
+                var directory = root;
+                // Two 32-character IDs, separators and .png add 70 characters to the data root.
+                // Extend only the image fixture and keep the database below the legacy limit.
+                while (longImagePath && directory.Length + 70 <= 260)
+                    directory = Path.Combine(directory, "image-source");
+                return directory;
+            }
+        }
+
         public FakeTokens Auth { get; } = new();
         public Transport Transport { get; } = new();
 
@@ -356,7 +376,7 @@ public sealed class GoogleDocumentAiWorkflowTests
                     config.AddInMemoryCollection(
                         new Dictionary<string, string?>
                         {
-                            ["paprika:DataDirectory"] = root,
+                            ["paprika:DataDirectory"] = DataDirectory,
                             ["paprika:Mode"] = "simulation",
                             ["paprika:AzureEndpoint"] = AzureOrigin,
                             ["paprika:AzureKey"] = "fake-azure-key",
@@ -382,7 +402,7 @@ public sealed class GoogleDocumentAiWorkflowTests
                 using var connection = new SqliteConnection(
                     new SqliteConnectionStringBuilder
                     {
-                        DataSource = Path.Combine(root, "jobs.sqlite"),
+                        DataSource = Path.Combine(DataDirectory, "jobs.sqlite"),
                     }.ToString()
                 );
                 SqliteConnection.ClearPool(connection);
