@@ -116,7 +116,9 @@ public sealed class GoogleDocumentAiClassifier(HttpClient http, IGoogleDocumentA
 
             if (mimeType != "application/pdf")
             {
-                using var image = SKCodec.Create(path) ?? throw new InvalidDataException();
+                // The codec owns its stream. Keep the upload stream at byte zero.
+                using var imageInput = File.OpenRead(path);
+                using var image = SKCodec.Create(imageInput) ?? throw new InvalidDataException();
                 if ((long)image.Info.Width * image.Info.Height > 40_000_000)
                     return Uncertain(
                         source.PageCount,
