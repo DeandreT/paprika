@@ -7,15 +7,16 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace paprika.Tests;
 
-public sealed class TeacherCandidateApiTests
+public sealed class TeacherCandidateApiTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task OriginalTeachersRequireExplicitAtomicReviewBeforeFitOrDownload()
     {
-        await using var host = new Host();
+        await using var host = new Host(output);
         using var client = host.Client();
         var dataset = await Post<TrainingDataset>(
             client,
@@ -80,15 +81,13 @@ public sealed class TeacherCandidateApiTests
         );
         Assert.Equal(
             HttpStatusCode.BadRequest,
-            (
-                await client.PostAsJsonAsync(api + "/models", new TrainRequest("Pending only"))
-            ).StatusCode
+            await Status(client.PostAsJsonAsync(api + "/models", new TrainRequest("Pending only")))
         );
         // Batch rollback includes the first valid item, even when the second is stale.
         var pod = new CandidateReview(rows[1].Id, rows[1].Version, "accepted", "pod");
         Assert.Equal(
             HttpStatusCode.Conflict,
-            (await Review(pod, new(single.Id, single.Version, "accepted", "invoice"))).StatusCode
+            await Status(Review(pod, new(single.Id, single.Version, "accepted", "invoice")))
         );
         Assert.All(await List(), c => Assert.Equal("pending", c.Status));
         var correct = new CandidateReview(
@@ -97,9 +96,12 @@ public sealed class TeacherCandidateApiTests
             "corrected",
             "bol"
         );
-        var competing = await Task.WhenAll(Review(pod, correct), Review(pod, correct));
-        Assert.Single(competing, r => r.IsSuccessStatusCode);
-        Assert.Single(competing, r => r.StatusCode == HttpStatusCode.Conflict);
+        var competing = await Task.WhenAll(
+            Status(Review(pod, correct)),
+            Status(Review(pod, correct))
+        );
+        Assert.Single(competing, status => (int)status is >= 200 and <= 299);
+        Assert.Single(competing, status => status == HttpStatusCode.Conflict);
         var model = await Post<TrainingModelResponse>(
             client,
             api + "/models",
@@ -163,7 +165,7 @@ public sealed class TeacherCandidateApiTests
     [Fact]
     public async Task ArchiveRemovesTrainingContentAndSharedReviewersCannotExport()
     {
-        await using var host = new Host();
+        await using var host = new Host(output);
         using var client = host.Client();
         const string api = "/api/training/datasets/default";
         var packet = await host.Process("jev", "Synthetic shipping instruction", "bol");
@@ -205,16 +207,16 @@ public sealed class TeacherCandidateApiTests
         );
         Assert.Equal(
             HttpStatusCode.NotFound,
-            (await client.PostAsJsonAsync(api + "/candidates/review", change)).StatusCode
+            await Status(client.PostAsJsonAsync(api + "/candidates/review", change))
         );
         Assert.Equal(
             HttpStatusCode.NotFound,
-            (
-                await client.PostAsJsonAsync(
+            await Status(
+                client.PostAsJsonAsync(
                     api + "/candidates/import",
                     new CandidateImportRequest([packet.Id])
                 )
-            ).StatusCode
+            )
         );
         using (var db = new SqliteConnection(store.ConnectionString))
         {
@@ -232,19 +234,13 @@ public sealed class TeacherCandidateApiTests
         }
         var config = host.Services.GetRequiredService<IConfiguration>();
         config["paprika:Operations:Mode"] = "shared";
-        Assert.Equal(
-            HttpStatusCode.Unauthorized,
-            (await client.GetAsync(api + "/export")).StatusCode
-        );
+        Assert.Equal(HttpStatusCode.Unauthorized, await Status(client.GetAsync(api + "/export")));
         client.DefaultRequestHeaders.Authorization = new("Bearer", Host.TestToken);
-        Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync(api + "/export")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, await Status(client.GetAsync(api + "/export")));
+        Assert.Equal(HttpStatusCode.Forbidden, await Status(client.GetAsync(api + "/candidates")));
         Assert.Equal(
             HttpStatusCode.Forbidden,
-            (await client.GetAsync(api + "/candidates")).StatusCode
-        );
-        Assert.Equal(
-            HttpStatusCode.Forbidden,
-            (await client.PostAsJsonAsync(api + "/candidates/review", change)).StatusCode
+            await Status(client.PostAsJsonAsync(api + "/candidates/review", change))
         );
         Assert.Equal(1, host.Transport.Calls);
     }
@@ -256,7 +252,13 @@ public sealed class TeacherCandidateApiTests
         return (await response.Content.ReadFromJsonAsync<T>())!;
     }
 
-    private sealed class Host : WebApplicationFactory<Program>
+    private static async Task<HttpStatusCode> Status(Task<HttpResponseMessage> request)
+    {
+        using var response = await request;
+        return response.StatusCode;
+    }
+
+    private sealed class Host(ITestOutputHelper diagnostics) : WebApplicationFactory<Program>
     {
         public const string TestToken = "synthetic-reviewer-fixture-not-a-secret";
         private readonly string root = Path.Combine(
@@ -339,9 +341,33 @@ public sealed class TeacherCandidateApiTests
         {
             var connection = Services.GetRequiredService<Store>().ConnectionString;
             await base.DisposeAsync();
-            using var pool = new SqliteConnection(connection);
-            SqliteConnection.ClearPool(pool);
-            Directory.Delete(root, true);
+            using (var pool = new SqliteConnection(connection))
+                SqliteConnection.ClearPool(pool);
+
+            // A Windows handle can briefly outlive shutdown. Clear the pool only once so
+            // connections reopened by late work stay visible as a cleanup failure.
+            const int sharingViolation = unchecked((int)0x80070020);
+            const int maxAttempts = 5;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    Directory.Delete(root, recursive: true);
+                    Assert.False(Directory.Exists(root));
+                    return;
+                }
+                catch (IOException error)
+                    when (OperatingSystem.IsWindows()
+                        && error.HResult == sharingViolation
+                        && attempt < maxAttempts
+                    )
+                {
+                    diagnostics.WriteLine(
+                        $"Fixture cleanup attempt {attempt}/{maxAttempts} after host shutdown and pool release: Windows sharing violation (0x80070020)."
+                    );
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+                }
+            }
         }
     }
 
